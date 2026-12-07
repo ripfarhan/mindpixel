@@ -13,7 +13,7 @@ It runs locally on a Windows PC with an NVIDIA GPU. The brain predictions come f
   - **Craft (15%):** flat stretches, drops, long shots, loudness and similar.
 
   The bands are Strong 80+, Promising 65+, Mixed 50+ and Weak 35+. Real problems cap the verdict: one serious problem holds it at Promising, two at Mixed, a critical one at Weak.
-- **No made-up probability:** a "chance it works" figure only appears once a model fitted on at least 8 of your reels predicts reels it hasn't seen with AUC 0.65 or better.
+- **Chance it beats your median reel, for reels you haven't posted yet:** at first a rough estimate from the score, kept between 25% and 75% with a range, and labelled as not learned from your data. Upload 8+ reels you have already posted and enter their Insights numbers once. When the model fitted on them predicts reels it hasn't seen with AUC 0.65 or better, every new reel gets a chance learned from your account.
 - **Real results:** each report has a box for the reel's Instagram Insights numbers (views, average watch time, skip rate, retention graph points, likes, shares, saves). The page shows predicted against real, and every save refits the simulator and re-tests it on reels it hasn't seen.
 - **Second-by-second charts:** an engagement index (visual, attention, salience and sound/body networks, minus the mind-wandering network), simulated audience, brain areas (faces, motion, language, hearing), loudness and movement.
 - **What's going wrong:** flat stretches, sudden drops, long shots, silence and weak openings. Each comes with timestamps you can click to jump to, plus a suggested fix. What works is listed too.

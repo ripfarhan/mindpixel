@@ -575,20 +575,33 @@ def analyse(d, ref=None, library=None):
 
 
 def hit_chance(f):
-    """Chance the reel beats your median reel. Only given when calibrate.py has fitted a model on
-    your real results AND that model predicted reels it had not seen better than a coin flip by a
-    clear margin. Otherwise None: no number is better than a made-up one."""
-    info = {"trusted": False, "n": 0}
+    """Chance this reel beats your median reel (more views than half of your reels).
+
+    Calibrated: a model fitted on your past reels' real results, switched on only when it predicted
+    reels it had not seen clearly better than a coin flip (calibrate.py). This is the one to trust.
+    Rough: until then, an estimate from the score, kept inside 25-75% with a wide range, because no
+    rule written without your data has earned the right to say 10% or 90%. If your real results
+    show the scores do not predict your views, the rough estimate is pulled further toward 50%."""
+    info = {"trusted": False, "n": 0, "kind": "rough"}
+    c = {}
     if CALIBRATION.exists():
         c = json.loads(CALIBRATION.read_text(encoding="utf-8-sig"))
-        info = {"trusted": bool(c.get("trusted")), "n": c.get("n", 0), "auc": c.get("loo_auc"),
-                "accuracy": c.get("loo_accuracy"), "watch_error_s": c.get("audience_loo_error_s"),
-                "skip_error": c.get("audience_loo_skip_error"), "audience_n": c.get("audience_n", 0),
-                "median_views": c.get("median")}
+        info.update({"trusted": bool(c.get("trusted")), "n": c.get("n", 0), "auc": c.get("loo_auc"),
+                     "accuracy": c.get("loo_accuracy"), "watch_error_s": c.get("audience_loo_error_s"),
+                     "skip_error": c.get("audience_loo_skip_error"), "audience_n": c.get("audience_n", 0),
+                     "median_views": c.get("median")})
         if "weights" in c and c.get("trusted"):
             x = sum(c["weights"][k] * (f.get(k, c["mean"][k]) - c["mean"][k]) / c["scale"][k] for k in c["weights"]) + c["bias"]
-            return 1 / (1 + math.exp(-x)), c.get("n", 0), info
-    return None, 0, info
+            p = 1 / (1 + math.exp(-x))
+            spread = 0.1 if c.get("n", 0) >= 20 else 0.15
+            info.update(kind="calibrated", low=max(0.02, p - spread), high=min(0.98, p + spread))
+            return p, c.get("n", 0), info
+    strength = 0.25
+    if c.get("loo_auc") is not None and c.get("n", 0) >= 8:
+        strength *= max(0.2, min(1.0, (c["loo_auc"] - 0.5) / 0.15))  # your data says the scores predict little
+    p = 0.5 + strength * math.tanh((f["total"] - 60) / 15)
+    info.update(low=max(0.1, p - 0.17), high=min(0.9, p + 0.17))
+    return p, 0, info
 
 
 def library_pool(folders):

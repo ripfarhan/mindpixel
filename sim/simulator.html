@@ -38,6 +38,7 @@ h3{font-size:12px;font-weight:600;color:var(--ink2);margin:16px 4px 8px;text-tra
 .media{position:sticky;top:16px}
 .card{background:var(--surface);border:1px solid var(--ring);border-radius:16px}
 .worst{margin-top:10px;font-size:13px}.worst span{color:var(--ink2)}
+.range{color:var(--ink2);font-size:13px}
 .badge.proof{border-color:#7a5b00;color:var(--warning)}
 .rform{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:14px}
 .rform label{font-size:12px;color:var(--ink2);display:flex;flex-direction:column;gap:4px}
@@ -196,7 +197,7 @@ function renderLib() {
       x.thumb ? el("img", {src: x.thumb + "?" + Math.round(x.mtime), alt: ""}) : el("div", {class: "ph"}),
       el("div", {class: "t"}, el("div", {class: "n", title: x.name}, x.name),
         el("div", {class: "m"}, el("span", {class: "pill"}, el("span", {class: "dot", style: "background:" + STATUS[k].c}),
-          Math.round(x.scores.total) + "/100"), " · " + clock(x.duration)))));
+          Math.round(x.scores.total) + "/100"), " · " + clock(x.duration) + (x.chance != null ? " · " + (x.calibrated ? "" : "~") + Math.round(x.chance * 100) + "% chance" : "")))));
   }
 }
 function renderJobs(jobs) {
@@ -428,22 +429,22 @@ function renderCalStatus() {
 function render() {
   const r = REP, S = r.series, main = $("report"); CHARTS.length = 0; main.replaceChildren();
   // ---- verdict: strict, and never claims more than the evidence supports
-  const k = band(r.verdict), cal = r.calibration || {};
+  const k = band(r.verdict), cal = LD.calibration || {};
   const sec1 = el("section", {class: "card"});
   const top = r.issues.find(i => i.severity === "critical" || i.severity === "serious");
-  const chanceLine = r.chance != null
-    ? el("div", {class: "chance"}, "Chance it beats your median reel: ", el("b", {}, Math.round(r.chance * 100) + "%"),
-        el("span", {class: "badge"}, "tested on " + cal.n + " of your reels, AUC " + (cal.auc ?? 0).toFixed(2)))
-    : el("div", {class: "chance"}, "Chance it works: ", el("b", {}, "not shown"),
-        el("span", {class: "badge proof"}, cal.n ? "the scores don't predict your views yet" : "not checked against real results"));
+  const ci = r.calibration || {}, pc = q => Math.round(q * 100) + "%", rough = ci.kind !== "calibrated";
+  const chanceLine = r.chance == null ? el("div", {class: "chance"}, "Chance it works: ", el("b", {}, "n/a"))
+    : el("div", {class: "chance"}, (rough ? "Rough chance it beats your median reel: " : "Chance it beats your median reel: "),
+        el("b", {}, pc(r.chance)), el("span", {class: "range"}, " (" + pc(ci.low) + "–" + pc(ci.high) + ")"),
+        el("span", {class: "badge" + (rough ? " proof" : "")}, rough ? "rough: not learned from your reels yet" : "learned from " + ci.n + " of your reels, AUC " + (ci.auc ?? 0).toFixed(2)));
   sec1.append(el("div", {class: "verdict"},
     el("div", {class: "score"}, Math.round(r.scores.total), el("small", {}, "/100")),
     el("div", {}, el("div", {class: "vtitle", style: "color:" + STATUS[k].c}, icon(k), el("span", {style: "color:var(--ink)"}, r.verdict)),
       chanceLine,
-      el("div", {class: "note"}, r.chance != null
-        ? "From a model fitted on your own reels and tested on reels it did not see."
-        : cal.n ? `Fitted on ${cal.n} reels with real results, but on reels it had not seen it predicted no better than AUC ${(cal.auc ?? 0).toFixed(2)} (0.5 = coin flip, needs 0.65). Until it does, a percentage would be made up.`
-                : "A percentage would be made up until the tool has been checked against your real results. Enter real numbers below for reels you have posted (8+ needed)."),
+      el("div", {class: "note"}, !rough
+        ? "From a model fitted on your past reels' real results and tested on reels it did not see. The range is its typical error."
+        : ci.n >= 8 ? `Your ${ci.n} past reels showed the scores barely predict your views (AUC ${(ci.auc ?? 0).toFixed(2)}; needs 0.65), so this stays close to 50%. Treat it as a coin flip with a lean.`
+        : "Estimated from the score with rules, kept between 25% and 75% on purpose. To make it a real prediction for every new reel: upload 8+ reels you have already posted and enter their Insights numbers once (" + (ci.n || 0) + " so far). After that, each unposted reel gets a chance learned from your account."),
       top ? el("div", {class: "worst"}, el("b", {}, "Biggest problem: "), top.title + ". ", el("span", {}, top.fix || "")) : null)));
   const tiles = el("div", {class: "tiles"});
   const T = [["Opening", r.scores.hook, "first second, measured: movement, a change, sound, first frame; plus brain at 4-7 s"],
