@@ -26,3 +26,6 @@ __pycache__/
 sim/results.json
 deleted/
 sim/ig/
+sim/*_log.txt
+sim/main_jobs_before_pause.json
+sim/main_server_err.txt
