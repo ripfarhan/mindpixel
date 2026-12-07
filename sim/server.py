@@ -95,6 +95,17 @@ def set_job(job, **kw):
             save_jobs()
 
 
+def main_busy():
+    """True while the main Reel Simulator (port 8765) has a job running or queued: one TRIBE run at a
+    time on the GPU is faster overall than two fighting over it."""
+    import urllib.request
+    try:
+        d = json.loads(urllib.request.urlopen("http://127.0.0.1:8765/api/library", timeout=5).read())
+        return any(j["status"] in ("running", "queued") for j in d.get("jobs", []))
+    except Exception:
+        return False
+
+
 def run_job(job):
     video = VIDEOS / job["video"]
     info = S.probe(video)
@@ -103,7 +114,11 @@ def run_job(job):
     sp = speed()
     set_job(job, name=name, duration=info["duration"], padded=pad,
             estimate=sp["fixed"] + sp["per_second"] * info["duration"])
-    while True:  # wait for the GPU (Blender renders can fill it)
+    while True:  # wait for the GPU (Blender renders can fill it); the main simulator goes first
+        if main_busy():
+            set_job(job, stage="Waiting for the GPU", detail="the main simulator (port 8765) is analysing; it goes first")
+            time.sleep(15)
+            continue
         free = gpu_free_mb()
         if free is None or free >= GPU_FREE_MB:
             break
