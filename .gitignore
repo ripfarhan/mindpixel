@@ -24,3 +24,4 @@ sim/calibration_model.json
 __pycache__/
 *.pyc
 sim/results.json
+deleted/

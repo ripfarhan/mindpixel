@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ from urllib.parse import quote, unquote, urlparse
 SIM = Path(__file__).resolve().parent
 RUN = SIM.parent
 VIDEOS, OUT = RUN / "videos", RUN / "out"
+DELETED = RUN / "deleted"  # "deleted" analyses go here, not to oblivion
 PY = sys.executable
 PORT = int(os.environ.get("SIM_PORT", 8765))
 GPU_FREE_MB = 10000  # wait for this much free GPU memory before starting TRIBE
@@ -221,6 +223,37 @@ def calibration_summary():
     return {k: c.get(k) for k in keys} | {"fitted_audience": "audience" in c, "min_chance": C.MIN_CHANCE, "min_auc": C.MIN_AUC}
 
 
+def delete_analysis(name):
+    """Move an analysis (report, brain data), its video and its real results to deleted/<time> <name>/.
+    Nothing is erased: move the folders back to restore it. The video stays if another analysis uses it."""
+    d = OUT / name
+    if not (d / "times.json").exists() or d.resolve().parent != OUT.resolve():
+        raise ValueError("No analysis with that name.")
+    with LOCK:
+        if any(j.get("name") == name and j["status"] == "running" for j in JOBS):
+            raise ValueError("It is being analysed right now; wait for it to finish.")
+    video = json.loads((d / "times.json").read_text()).get("video")
+    dest = DELETED / (time.strftime("%Y-%m-%d %H%M%S ") + name)
+    dest.mkdir(parents=True)
+    shutil.move(str(d), str(dest / "analysis"))
+    others = [o for o in OUT.iterdir() if (o / "times.json").exists()
+              and json.loads((o / "times.json").read_text()).get("video") == video]
+    if video and not others:
+        for src in (VIDEOS / video, VIDEOS / "padded" / video):
+            if src.is_file():
+                shutil.move(str(src), str(dest / (("padded " if src.parent.name == "padded" else "") + src.name)))
+    with LOCK:
+        res = C.load_results()
+        if name in res:
+            (dest / "results.json").write_text(json.dumps({name: res.pop(name)}, indent=1), encoding="utf-8")
+            C.RESULTS.write_text(json.dumps(res, indent=1), encoding="utf-8")
+            threading.Thread(target=calibrate_bg, daemon=True).start()
+        JOBS[:] = [j for j in JOBS if j.get("name") != name]
+        save_jobs()
+    log("deleted", name, "->", dest)
+    return dest
+
+
 MESH = None
 
 
@@ -400,6 +433,13 @@ class Handler(BaseHTTPRequestHandler):
                 C.RESULTS.write_text(json.dumps(res, indent=1), encoding="utf-8")
             threading.Thread(target=calibrate_bg, daemon=True).start()
             return self.send(200, {"ok": True, "saved": clean})
+        if p == "/api/delete":
+            name = unquote(urlparse(self.path).query.partition("name=")[2])
+            try:
+                dest = delete_analysis(name)
+            except (ValueError, OSError) as e:
+                return self.send(400, {"error": str(e)})
+            return self.send(200, {"ok": True, "moved_to": str(dest)})
         if p == "/api/rescore":
             threading.Thread(target=rescore, daemon=True).start()
             return self.send(200, {"ok": True})

@@ -21,6 +21,9 @@ aside{position:sticky;top:16px;max-height:calc(100vh - 90px);overflow:auto}
 #drop.over{border-color:var(--s1);color:var(--ink);background:rgba(51,140,237,.08)}
 #drop b{color:var(--ink);display:block;margin-bottom:4px}
 h3{font-size:12px;font-weight:600;color:var(--ink2);margin:16px 4px 8px;text-transform:uppercase;letter-spacing:.06em}
+.iwrap{position:relative}
+.idel{position:absolute;right:6px;top:6px;z-index:2;width:22px;height:22px;border-radius:6px;border:1px solid #444;background:var(--surface2);color:var(--ink2);font-size:14px;line-height:1;padding:0;opacity:0;transition:opacity .12s}
+.iwrap:hover .idel,.idel:focus-visible{opacity:1}.idel:hover{color:var(--critical);border-color:var(--critical)}
 .item{display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:none;border:1px solid transparent;border-radius:12px;padding:6px;margin-bottom:4px}
 .item:hover{background:var(--surface)} .item.on{background:var(--surface);border-color:#444}
 .item img,.item .ph{width:64px;height:40px;object-fit:cover;border-radius:7px;background:#222;flex:none}
@@ -191,16 +194,26 @@ async function loadLibrary(openNewest) {
   clearTimeout(pollT); if (busy) pollT = setTimeout(loadLibrary, 2000);
   return r;
 }
+async function deleteAnalysis(name) {
+  if (!confirm(`Delete "${name}"?\n\nIts report, brain data, video and any real results you entered move to the "deleted" folder next to "out". It disappears from here; to restore it, move its folders back.`)) return;
+  const x = await fetch("/api/delete?name=" + encodeURIComponent(name), {method: "POST"});
+  const j = await x.json().catch(() => ({}));
+  if (!x.ok) return toast(j.error || "Could not delete");
+  toast("Deleted " + name + " (moved to the deleted folder)");
+  if (CUR === name) { CUR = null; REP = null; v.removeAttribute("src"); v.load(); $("report").replaceChildren(el("div", {class: "card empty"}, "Upload a video or pick one from the list.")); history.replaceState(null, "", location.pathname); }
+  loadLibrary(false);
+}
 function renderLib() {
   const box = $("lib"); box.replaceChildren();
   if (!LIB.length) box.append(el("div", {class: "note", style: "padding:4px"}, "Nothing analysed yet."));
   for (const x of LIB) {
     const k = band(x.verdict);
-    box.append(el("button", {class: "item" + (x.name === CUR ? " on" : ""), onclick: () => open(x.name)},
+    box.append(el("div", {class: "iwrap"}, el("button", {class: "idel", title: "Delete this analysis", "aria-label": "Delete " + x.name, onclick: () => deleteAnalysis(x.name)}, "×"),
+      el("button", {class: "item" + (x.name === CUR ? " on" : ""), onclick: () => open(x.name)},
       x.thumb ? el("img", {src: x.thumb + "?" + Math.round(x.mtime), alt: ""}) : el("div", {class: "ph"}),
       el("div", {class: "t"}, el("div", {class: "n", title: x.name}, x.name),
         el("div", {class: "m"}, el("span", {class: "pill"}, el("span", {class: "dot", style: "background:" + STATUS[k].c}),
-          Math.round(x.scores.total) + "/100"), " · " + clock(x.duration) + (x.chance != null ? " · " + (x.calibrated ? "" : "~") + Math.round(x.chance * 100) + "% chance" : "")))));
+          Math.round(x.scores.total) + "/100"), " · " + clock(x.duration) + (x.chance != null ? " · " + (x.calibrated ? "" : "~") + Math.round(x.chance * 100) + "% chance" : ""))))));
   }
 }
 function renderJobs(jobs) {
