@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Reel Simulator</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark;
+ --page:#0b0b0b;--surface:#191919;--surface2:#222;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--ring:rgba(255,255,255,.10);
+ --s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
+ --good:#0aac23;--warning:#fbb315;--serious:#f18a59;--critical:#dc3c3d;--up:#53c556}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+button{font:inherit;color:inherit;cursor:pointer}
+header{display:flex;align-items:center;gap:16px;padding:12px 20px;border-bottom:1px solid var(--ring)}
+header b{font-size:17px} header .sub{color:var(--ink2);font-size:12px}
+header .grow{flex:1}
+.primary{background:var(--ink);color:#0b0b0b;border:0;border-radius:10px;padding:9px 16px;font-weight:600}
+.ghost{background:none;border:1px solid var(--ring);border-radius:10px;padding:6px 12px;color:var(--ink)}
+.ghost.on{background:var(--surface2);border-color:#555}
+.app{display:grid;grid-template-columns:260px minmax(360px,480px) minmax(0,1fr);gap:16px;padding:16px;align-items:start}
+aside{position:sticky;top:16px;max-height:calc(100vh - 90px);overflow:auto}
+#drop{border:1.5px dashed #444;border-radius:14px;padding:22px 14px;text-align:center;color:var(--ink2);cursor:pointer;margin-bottom:14px}
+#drop.over{border-color:var(--s1);color:var(--ink);background:rgba(51,140,237,.08)}
+#drop b{color:var(--ink);display:block;margin-bottom:4px}
+h3{font-size:12px;font-weight:600;color:var(--ink2);margin:16px 4px 8px;text-transform:uppercase;letter-spacing:.06em}
+.item{display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:none;border:1px solid transparent;border-radius:12px;padding:6px;margin-bottom:4px}
+.item:hover{background:var(--surface)} .item.on{background:var(--surface);border-color:#444}
+.item img,.item .ph{width:64px;height:40px;object-fit:cover;border-radius:7px;background:#222;flex:none}
+.item .t{flex:1;min-width:0} .item .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .m{font-size:12px;color:var(--ink2)}
+.pill{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
+.job{position:relative;background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:10px 12px;margin-bottom:8px}
+.job .jb{float:right;display:flex;gap:4px;margin:-2px -4px 0 6px}
+.jx{background:none;border:1px solid var(--ring);color:var(--ink2);border-radius:6px;width:22px;height:22px;font-size:13px;line-height:1;cursor:pointer;padding:0}
+.jx:hover{color:var(--ink);border-color:var(--ink2)}
+.job .n{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.job .st{font-size:12px;color:var(--ink)} .job .dt{font:11px ui-monospace,Consolas,monospace;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.bar{height:4px;border-radius:2px;background:#2c2c2c;margin-top:8px;overflow:hidden}.bar i{display:block;height:100%;background:var(--s1);border-radius:2px}
+.media{position:sticky;top:16px}
+.card{background:var(--surface);border:1px solid var(--ring);border-radius:16px}
+.player{overflow:hidden;background:#000;border-radius:16px 16px 0 0}
+video{display:block;width:100%;max-height:52vh;background:#000}
+.mediactl{display:flex;gap:8px;align-items:center;padding:10px 12px;border-top:1px solid var(--ring)}
+.mediactl span{color:var(--ink2);font-size:12px;margin-left:auto;font-variant-numeric:tabular-nums}
+.brainwrap{position:relative;height:min(46vh,440px);min-height:320px;border-top:1px solid var(--ring)}
+#brain{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+.brainlbl{position:absolute;left:12px;top:10px;font-size:12px;color:var(--ink2);pointer-events:none}
+.legend{position:absolute;right:12px;top:10px;width:140px;font-size:11px;color:var(--ink2);pointer-events:none}
+.legend i{display:block;height:6px;border-radius:3px;margin:3px 0;background:linear-gradient(90deg,#5c0000,#d40000,#ff6a00,#ffd000,#fffbe0)}
+.legend div{display:flex;justify-content:space-between}
+.brainctl{display:flex;gap:8px;align-items:center;padding:10px 12px;border-top:1px solid var(--ring);font-size:12px;color:var(--ink2)}
+.brainctl input{flex:1;accent-color:#ddd}
+main{min-width:0}
+section{margin-bottom:16px;padding:18px 20px}
+section h2{font-size:15px;margin:0 0 4px} section .lead{color:var(--ink2);font-size:13px;margin:0 0 14px}
+.empty{color:var(--ink2);padding:60px 20px;text-align:center}
+.verdict{display:grid;grid-template-columns:auto 1fr;gap:24px;align-items:center}
+.score{font-size:64px;font-weight:700;line-height:1}.score small{font-size:18px;color:var(--ink2);font-weight:500}
+.vtitle{font-size:20px;font-weight:600;display:flex;align-items:center;gap:8px}
+.chance{margin-top:6px;font-size:14px}.chance b{font-size:18px}
+.badge{font-size:11px;border:1px solid #555;color:var(--ink2);border-radius:6px;padding:1px 6px;margin-left:6px}
+.note{font-size:12px;color:var(--ink2);margin-top:4px}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:18px}
+.tile{background:var(--surface2);border-radius:12px;padding:12px}
+.tile .k{font-size:12px;color:var(--ink2)} .tile .v{font-size:26px;font-weight:650}
+.tile .bar{margin-top:6px} .tile .d{font-size:12px;color:var(--ink2);margin-top:6px}
+.aud{display:flex;gap:22px;flex-wrap:wrap;margin-top:14px;font-size:13px;color:var(--ink2)}.aud b{color:var(--ink);font-size:16px}
+.chart{position:relative;margin:4px 0 14px}
+.chart svg{display:block;width:100%;overflow:visible}
+.ctitle{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:13px;margin-top:6px}
+.ctitle b{font-weight:600}.ctitle span{color:var(--ink2);font-size:12px}
+.tip{position:absolute;pointer-events:none;background:#262626;border:1px solid #3a3a3a;border-radius:10px;padding:8px 10px;font-size:12px;min-width:150px;display:none;z-index:5;box-shadow:0 6px 18px rgba(0,0,0,.4)}
+.tip .h{color:var(--ink2);margin-bottom:4px}.tip .r{display:flex;align-items:center;gap:7px;white-space:nowrap}
+.tip .r b{font-weight:600;font-variant-numeric:tabular-nums}.tip .r span{color:var(--ink2)}
+.tip .r s{display:inline-block;width:12px;height:2px;border-radius:1px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 2px}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--ring);background:none;border-radius:20px;padding:4px 10px;font-size:12px;color:var(--ink2)}
+.chip.on{color:var(--ink);border-color:#555;background:var(--surface2)}
+.chip s{display:inline-block;width:12px;height:2px;border-radius:1px}
+.cols{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:16px}
+.iss{border-top:1px solid var(--ring);padding:12px 0}
+.iss:first-of-type{border-top:0}
+.sev{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600}
+.sev svg{flex:none}
+.iss .tt{font-weight:600;margin:3px 0}
+.iss .dd{color:var(--ink2);font-size:13px}.iss .fx{font-size:13px;margin-top:5px}.iss .fx b{font-weight:600}
+.tbtn{background:var(--surface2);border:1px solid #3a3a3a;border-radius:8px;padding:2px 8px;font-size:12px;margin:6px 6px 0 0;font-variant-numeric:tabular-nums}
+.tbtn:hover{border-color:#777}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--ink2);font-weight:500;font-size:12px;padding:6px 8px;border-bottom:1px solid var(--axis)}
+td{padding:7px 8px;border-bottom:1px solid var(--grid);vertical-align:top}
+td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.g td{color:var(--ink2);font-size:12px;font-weight:600;padding-top:16px;border-bottom:0;text-transform:uppercase;letter-spacing:.05em}
+td .nt{color:var(--ink2);font-size:12px}
+.prof{display:grid;grid-template-columns:150px 1fr 56px;gap:6px 12px;align-items:center;font-size:13px}
+.prof .lbl span{display:block;color:var(--ink2);font-size:11px;line-height:1.3}
+.prof .track{position:relative;height:16px}
+.prof .track i{position:absolute;top:2px;height:12px;border-radius:4px}
+.prof .track .mid{position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--axis)}
+.prof .val{font-variant-numeric:tabular-nums;text-align:right}
+.about p{color:var(--ink2);font-size:13px;margin:6px 0 10px}.about b{color:var(--ink)}
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#2a2a2a;border:1px solid #444;border-radius:12px;padding:10px 16px;display:none;z-index:20}
+@media(max-width:1250px){.app{grid-template-columns:240px minmax(0,1fr)}.media{position:static;grid-column:2}main{grid-column:2}}
+@media(max-width:800px){.app{grid-template-columns:1fr}aside,.media,main{grid-column:1;position:static}.tiles{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}}
+</style></head><body>
+<header>
+ <div><b>Reel Simulator</b><div class="sub">Predicted brain response (TRIBE v2) + measured edit, sound and picture. Runs on this computer.</div></div>
+ <div class="grow"></div>
+ <button class="primary" id="uploadBtn">Upload video</button><input type="file" id="file" accept="video/*" hidden multiple>
+</header>
+<div class="app">
+ <aside>
+  <div id="drop"><b>Drop a video here</b>or click to choose. mp4, mov, webm.<br>About 6 s of GPU time per second of video.</div>
+  <div id="jobs"></div>
+  <h3>Analysed videos</h3>
+  <div id="lib"></div>
+ </aside>
+ <div class="media card">
+  <div class="player"><video id="v" controls playsinline preload="metadata"></video></div>
+  <div class="brainwrap"><canvas id="brain" aria-label="3D brain showing predicted activity, synced with the video. Drag to rotate, scroll to zoom."></canvas>
+   <div class="brainlbl" id="sec">Predicted brain activity</div>
+   <div class="legend"><div><span>Low</span><span>High</span></div><i></i><div style="justify-content:center">z-score, white = 0.5+</div></div></div>
+  <div class="brainctl"><button class="ghost" id="openB">Open</button><button class="ghost on" id="closeB">Side</button>
+   <span>Show above</span><input id="thr" type="range" min="0.03" max="0.35" step="0.01" value="0.12"><span id="thrv">0.12</span></div>
+ </div>
+ <main id="report"><div class="card empty">Upload a video or pick one from the list.</div></main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), v = $("v");
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, x] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = x; else if (k === "style") e.style.cssText = x;
+    else if (k.startsWith("on")) e[k] = x; else e.setAttribute(k, x);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return e;
+}
+function sv(tag, attrs) { const e = document.createElementNS(NS, tag); for (const [k, x] of Object.entries(attrs || {})) e.setAttribute(k, x); return e; }
+const clock = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+const fmt = (x, d = 2, sign = false) => x == null || !isFinite(x) ? "n/a" : (sign && x > 0 ? "+" : "") + x.toFixed(d);
+function toast(msg, ms = 4000) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", ms); }
+
+// ---------------------------------------------------------------- status
+const STATUS = {
+  good: {c: "var(--good)", label: "Working"}, warning: {c: "var(--warning)", label: "Warning"},
+  serious: {c: "var(--serious)", label: "Serious"}, critical: {c: "var(--critical)", label: "Critical"},
+  info: {c: "var(--ink2)", label: "Note"}};
+function icon(kind) {
+  const s = sv("svg", {width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": "true"}), c = STATUS[kind].c;
+  if (kind === "good") { s.append(sv("circle", {cx: 7, cy: 7, r: 6.5, fill: c}), sv("path", {d: "M4 7.2l2 2 4-4.4", stroke: "#0b0b0b", "stroke-width": 1.8, fill: "none", "stroke-linecap": "round"})); }
+  else if (kind === "critical") { s.append(sv("circle", {cx: 7, cy: 7, r: 6.5, fill: c}), sv("path", {d: "M4.6 4.6l4.8 4.8M9.4 4.6l-4.8 4.8", stroke: "#fff", "stroke-width": 1.8, "stroke-linecap": "round"})); }
+  else if (kind === "serious") { s.append(sv("path", {d: "M7 .8L13.4 12.6H.6z", fill: c}), sv("path", {d: "M7 5v3.6M7 10.4v.2", stroke: "#0b0b0b", "stroke-width": 1.7, "stroke-linecap": "round"})); }
+  else if (kind === "warning") { s.append(sv("circle", {cx: 7, cy: 7, r: 6.5, fill: c}), sv("path", {d: "M7 3.6v4.2M7 10.2v.2", stroke: "#0b0b0b", "stroke-width": 1.8, "stroke-linecap": "round"})); }
+  else { s.append(sv("circle", {cx: 7, cy: 7, r: 6, fill: "none", stroke: c, "stroke-width": 1.4}), sv("path", {d: "M7 6.2v4M7 4v.2", stroke: c, "stroke-width": 1.6, "stroke-linecap": "round"})); }
+  return s;
+}
+const band = total => total >= 72 ? "good" : total >= 60 ? "good" : total >= 47 ? "warning" : total >= 35 ? "serious" : "critical";
+function sevTag(kind, text) { return el("span", {class: "sev", style: "color:" + STATUS[kind].c}, icon(kind), text || STATUS[kind].label); }
+
+// ---------------------------------------------------------------- library, jobs, upload
+let LIB = [], CUR = null, REP = null, pollT = null, seenDone = new Set(), uploads = [];
+async function loadLibrary(openNewest) {
+  const r = await fetch("/api/library").then(x => x.json());
+  LIB = r.items; renderJobs(r.jobs); renderLib();
+  for (const j of r.jobs) if (j.status === "done" && !seenDone.has(j.id)) {
+    seenDone.add(j.id); if (openNewest !== false && j.name) { toast("Report ready: " + j.name); open(j.name); }
+  }
+  const busy = r.jobs.some(j => j.status === "queued" || j.status === "running") || uploads.length;
+  clearTimeout(pollT); if (busy) pollT = setTimeout(loadLibrary, 2000);
+  return r;
+}
+function renderLib() {
+  const box = $("lib"); box.replaceChildren();
+  if (!LIB.length) box.append(el("div", {class: "note", style: "padding:4px"}, "Nothing analysed yet."));
+  for (const x of LIB) {
+    const k = band(x.scores.total);
+    box.append(el("button", {class: "item" + (x.name === CUR ? " on" : ""), onclick: () => open(x.name)},
+      x.thumb ? el("img", {src: x.thumb + "?" + Math.round(x.mtime), alt: ""}) : el("div", {class: "ph"}),
+      el("div", {class: "t"}, el("div", {class: "n", title: x.name}, x.name),
+        el("div", {class: "m"}, el("span", {class: "pill"}, el("span", {class: "dot", style: "background:" + STATUS[k].c}),
+          Math.round(x.scores.total) + "/100"), " · " + clock(x.duration)))));
+  }
+}
+function renderJobs(jobs) {
+  const box = $("jobs"); box.replaceChildren();
+  for (const u of uploads) box.append(el("div", {class: "job"}, el("div", {class: "n"}, u.name),
+    el("div", {class: "st"}, "Uploading " + Math.round(u.p * 100) + "%"), el("div", {class: "bar"}, el("i", {style: "width:" + u.p * 100 + "%"}))));
+  const now = Date.now() / 1000;
+  for (const j of jobs.filter(j => j.status !== "done" || now - (j.finished || 0) < 20)) {
+    const run = j.status === "running", est = j.estimate || 0, el_ = j.elapsed || 0;
+    const p = j.status === "done" ? 1 : run && est ? Math.min(0.95, el_ / est) : 0;
+    const left = run && est ? Math.max(0, est - el_) : 0;
+    const act = (what, label, text) => el("button", {class: "jx", title: label, "aria-label": label,
+      onclick: () => fetch("/api/job/" + what + "?id=" + encodeURIComponent(j.id), {method: "POST"}).then(() => loadLibrary())}, text);
+    box.append(el("div", {class: "job"},
+      run ? null : el("div", {class: "jb"}, j.status === "queued" ? null : act("start", "Run this video", "▶"),
+                      act("remove", "Remove from the list", "×")),
+      el("div", {class: "n"}, j.name || j.video),
+      el("div", {class: "st"}, j.status === "failed" ? sevTag("critical", "Failed") : j.stage +
+        (j.status === "queued" ? "" : left > 30 ? " · about " + Math.ceil(left / 60) + " min left" : "")),
+      j.detail ? el("div", {class: "dt", title: j.detail}, j.detail) : null,
+      j.status !== "failed" ? el("div", {class: "bar"}, el("i", {style: "width:" + p * 100 + "%"})) : null));
+  }
+}
+function upload(file) {
+  const u = {name: file.name, p: 0}; uploads.push(u); renderJobs([]);
+  const x = new XMLHttpRequest(); x.open("POST", "/api/upload");
+  x.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+  x.upload.onprogress = e => { if (e.lengthComputable) { u.p = e.loaded / e.total; loadLibrary(false); } };
+  x.onload = () => { uploads = uploads.filter(y => y !== u);
+    if (x.status !== 200) { let m = "Upload failed"; try { m = JSON.parse(x.responseText).error; } catch (e) {} toast(m); }
+    loadLibrary(); };
+  x.onerror = () => { uploads = uploads.filter(y => y !== u); toast("Upload failed"); loadLibrary(); };
+  x.send(file);
+}
+$("uploadBtn").onclick = $("drop").onclick = () => $("file").click();
+$("file").onchange = e => { [...e.target.files].forEach(upload); e.target.value = ""; };
+for (const t of [document.body]) {
+  t.addEventListener("dragover", e => { e.preventDefault(); $("drop").classList.add("over"); });
+  t.addEventListener("dragleave", e => { if (!e.relatedTarget) $("drop").classList.remove("over"); });
+  t.addEventListener("drop", e => { e.preventDefault(); $("drop").classList.remove("over"); [...e.dataTransfer.files].forEach(upload); });
+}
+
+// ---------------------------------------------------------------- charts
+const CHARTS = [];
+const NETS = [["z_visual", "var(--s1)"], ["z_somatomotor", "var(--s2)"], ["z_dorsal_attention", "var(--s3)"], ["z_salience", "var(--s4)"],
+  ["z_limbic", "var(--s5)"], ["z_control", "var(--s6)"], ["z_default", "var(--s7)"], ["z_faces", "var(--s8)"]];
+let shownNets = ["z_visual", "z_dorsal_attention", "z_salience", "z_default"];
+function seek(t, play) { v.currentTime = Math.max(0, t); if (play) v.play().catch(() => {}); }
+
+function chart(host, o) {
+  const n = REP.rows, H = o.height || 170, L = 46, R = o.right || 14, T = 12, B = 22;
+  const wrap = el("div", {class: "chart"}), tip = el("div", {class: "tip"});
+  host.append(wrap);
+  const state = {wrap, draw, playhead: null, x: null};
+  function draw() {
+    const W = Math.max(300, wrap.clientWidth);
+    const s = sv("svg", {viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": o.aria || ""});
+    const x = t => L + t / n * (W - L - R);
+    // scale from the reliable seconds only, so edge artefacts do not squash the rest
+    const bad = k => (o.unreliable || []).some(([a, b]) => k >= a && k < b);
+    let vals = o.series.flatMap(q => q.values.filter((_, k) => !bad(k))).filter(q => q != null && isFinite(q));
+    let lo = o.yMin != null ? o.yMin : Math.min(0, ...vals), hi = o.yMax != null ? o.yMax : Math.max(0, ...vals);
+    if (o.pad !== false && o.yMin == null) { const p = (hi - lo) * 0.08 || 0.1; lo -= p; hi += p; }
+    const y = q => T + (hi - q) / (hi - lo) * (H - T - B);
+    // unreliable stretches
+    for (const [a, b] of (o.unreliable || [])) {
+      const r = sv("rect", {x: x(Math.max(0, a)), y: T, width: Math.max(0, x(Math.min(n, b)) - x(Math.max(0, a))), height: H - T - B, fill: "url(#hatch)"});
+      s.append(r);
+    }
+    const defs = sv("defs"); const pat = sv("pattern", {id: "hatch", width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)"});
+    pat.append(sv("rect", {width: 6, height: 6, fill: "#1e1e1e"}), sv("line", {x1: 0, y1: 0, x2: 0, y2: 6, stroke: "#2b2b2b", "stroke-width": 3}));
+    defs.append(pat); s.prepend(defs);
+    for (const b of (o.bands || [])) {
+      s.append(sv("rect", {x: x(b.start), y: T, width: x(b.end) - x(b.start), height: H - T - B, fill: b.fill, opacity: b.opacity || .11, rx: 3}));
+    }
+    // grid + y ticks
+    const ticks = o.yTicks ? o.yTicks(lo, hi) : niceTicks(lo, hi, 4);
+    for (const q of ticks) {
+      const zero = Math.abs(q) < 1e-9 && o.zero !== false;
+      s.append(sv("line", {x1: L, x2: W - R, y1: y(q), y2: y(q), stroke: zero ? "var(--axis)" : "var(--grid)", "stroke-width": 1}));
+      const tx = sv("text", {x: L - 7, y: y(q) + 4, "text-anchor": "end", "font-size": 11, fill: "var(--ink2)"}); tx.textContent = o.yFmt ? o.yFmt(q) : fmt(q, 1); s.append(tx);
+    }
+    // x ticks
+    const step = n <= 40 ? 5 : n <= 90 ? 10 : n <= 240 ? 30 : 60;
+    for (let t = 0; t <= n; t += step) {
+      const tx = sv("text", {x: x(t), y: H - 6, "text-anchor": "middle", "font-size": 11, fill: "var(--ink2)"}); tx.textContent = clock(t); s.append(tx);
+    }
+    // cut ticks
+    for (const c of (o.cuts || [])) s.append(sv("line", {x1: x(c), x2: x(c), y1: H - B - 6, y2: H - B, stroke: "var(--ink2)", "stroke-width": 1}));
+    // series
+    for (const q of o.series) {
+      let d = "", pen = false;
+      q.values.forEach((val, k) => { if (val == null || !isFinite(val)) { pen = false; return; }
+        d += (pen ? "L" : "M") + x(k + .5).toFixed(1) + " " + y(Math.max(lo, Math.min(hi, val))).toFixed(1); pen = true; });
+      if (q.area) {
+        const base = y(Math.max(lo, 0));
+        const a = sv("path", {d: d + `L${x(n - .5)} ${base}L${x(.5)} ${base}Z`, fill: q.color, opacity: .12}); s.append(a);
+      }
+      s.append(sv("path", {d, fill: "none", stroke: q.color, "stroke-width": q.width || 2, "stroke-linejoin": "round", "stroke-linecap": "round", opacity: q.opacity || 1}));
+    }
+    // direct labels at the right end
+    if (o.endLabels) {
+      const ends = o.series.filter(q => q.label).map(q => { let k = q.values.length - 1; while (k > 0 && (q.values[k] == null || bad(k))) k--;
+        return {q, yy: y(Math.max(lo, Math.min(hi, q.values[k])))}; }).sort((a, b) => a.yy - b.yy);
+      let last = -1e9;
+      for (const e of ends) { const yy = Math.max(e.yy, last + 13); last = yy;
+        const tx = sv("text", {x: W - R + 6, y: yy + 4, "font-size": 11, fill: "var(--ink2)"}); tx.textContent = e.q.label; s.append(tx); }
+    }
+    // markers
+    for (const m of (o.markers || [])) {
+      const cx = x(m.t + .5), cy = y(m.y);
+      if (m.shape === "down") s.append(sv("path", {d: `M${cx - 5} ${cy - 9}L${cx + 5} ${cy - 9}L${cx} ${cy - 1}Z`, fill: m.color, stroke: "var(--surface)", "stroke-width": 2}));
+      else s.append(sv("circle", {cx, cy, r: 5, fill: m.color, stroke: "var(--surface)", "stroke-width": 2}));
+      if (m.label) { const tx = sv("text", {x: cx, y: cy - 12, "text-anchor": "middle", "font-size": 11, fill: "var(--ink)"}); tx.textContent = m.label; s.append(tx); }
+    }
+    for (const b of (o.bands || [])) if (b.label) {
+      const tx = sv("text", {x: (x(b.start) + x(b.end)) / 2, y: T + 12, "text-anchor": "middle", "font-size": 11, fill: "var(--ink2)"}); tx.textContent = b.label; s.append(tx);
+    }
+    const hover = sv("line", {y1: T, y2: H - B, stroke: "#777", "stroke-width": 1, visibility: "hidden"});
+    const ph = sv("line", {y1: T - 4, y2: H - B, stroke: "var(--ink)", "stroke-width": 1.5});
+    s.append(hover, ph);
+    const hit = sv("rect", {x: L, y: 0, width: W - L - R, height: H, fill: "transparent", style: "cursor:pointer"});
+    s.append(hit);
+    hit.onpointermove = e => {
+      const b = s.getBoundingClientRect(), px = (e.clientX - b.left) * W / b.width;
+      const k = Math.max(0, Math.min(n - 1, Math.floor((px - L) / (W - L - R) * n)));
+      hover.setAttribute("x1", x(k + .5)); hover.setAttribute("x2", x(k + .5)); hover.setAttribute("visibility", "visible");
+      tip.replaceChildren(el("div", {class: "h"}, clock(k) + (o.tipNote ? o.tipNote(k) : "")),
+        ...o.series.filter(q => q.label || q.tipLabel).map(q => el("div", {class: "r"}, el("s", {style: "background:" + q.color}),
+          el("b", {}, q.values[k] == null ? "n/a" : (q.tipFmt || (z => fmt(z, 2, true)))(q.values[k])), el("span", {}, q.tipLabel || q.label))),
+        ...(o.tipExtra ? o.tipExtra(k) : []));
+      tip.style.display = "block";
+      const tx = (e.clientX - b.left) + 14, tw = tip.offsetWidth;
+      tip.style.left = (tx + tw > b.width ? tx - tw - 28 : tx) + "px"; tip.style.top = "6px";
+    };
+    hit.onpointerleave = () => { hover.setAttribute("visibility", "hidden"); tip.style.display = "none"; };
+    hit.onclick = e => { const b = s.getBoundingClientRect(), px = (e.clientX - b.left) * W / b.width; seek((px - L) / (W - L - R) * n); };
+    wrap.replaceChildren(s, tip);
+    state.playhead = ph; state.x = x;
+  }
+  draw(); CHARTS.push(state); return state;
+}
+function niceTicks(lo, hi, count) {
+  const span = hi - lo || 1, raw = span / count, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw);
+  const out = []; for (let q = Math.ceil(lo / step) * step; q <= hi + 1e-9; q += step) out.push(+q.toFixed(10)); return out;
+}
+new ResizeObserver(() => { clearTimeout(window._rz); window._rz = setTimeout(() => CHARTS.forEach(c => c.draw()), 120); }).observe($("report"));
+
+// ---------------------------------------------------------------- report
+async function open(name) {
+  CUR = name; renderLib();
+  const rep = await fetch("/out/" + encodeURIComponent(name) + "/report.json").then(x => x.json());
+  REP = rep;
+  v.src = "/videos/" + encodeURIComponent(rep.video);
+  history.replaceState(null, "", "#" + encodeURIComponent(name));
+  render();
+  loadBrain(name);
+}
+function render() {
+  const r = REP, S = r.series, main = $("report"); CHARTS.length = 0; main.replaceChildren();
+  // ---- verdict
+  const k = band(r.scores.total);
+  const sec1 = el("section", {class: "card"});
+  sec1.append(el("div", {class: "verdict"},
+    el("div", {class: "score"}, Math.round(r.scores.total), el("small", {}, "/100")),
+    el("div", {}, el("div", {class: "vtitle", style: "color:" + STATUS[k].c}, icon(k), el("span", {style: "color:var(--ink)"}, r.verdict)),
+      el("div", {class: "chance"}, "Chance it works: ", el("b", {}, Math.round(r.chance * 100) + "%"),
+        el("span", {class: "badge"}, r.calibrated ? "calibrated on " + r.calibrated + " of your reels" : "uncalibrated guess")),
+      el("div", {class: "note"}, r.calibrated ? "Probability of beating your median reel, from a model fitted on your own results."
+        : "A rough guess from the score, not yet learned from real view counts. Calibrate it with your own reels' stats to make it a real probability (see How this works)."))));
+  const tiles = el("div", {class: "tiles"});
+  const T = [["Hook", r.scores.hook, "first 3 s: brain response, first change, sound, light"],
+    ["Brain engagement", r.scores.brain, "average predicted engagement vs the reference set"],
+    ["Audience", r.scores.retention, "simulated average watch share"],
+    ["Craft", r.scores.craft, "pacing, sound, frame, flagged problems"]];
+  for (const [kk, val, d] of T) tiles.append(el("div", {class: "tile"}, el("div", {class: "k"}, kk), el("div", {class: "v"}, Math.round(val)),
+    el("div", {class: "bar"}, el("i", {style: "width:" + val + "%"})), el("div", {class: "d"}, d)));
+  sec1.append(tiles);
+  const a = r.audience;
+  sec1.append(el("div", {class: "aud"}, el("span", {}, el("b", {}, Math.round(a.hold3 * 100) + "%"), " still watching after 3 s"),
+    el("span", {}, el("b", {}, Math.round(a.avg_watch * 100) + "%"), " average watch (" + a.watch_time.toFixed(1) + " s)"),
+    el("span", {}, el("b", {}, Math.round(a.completion * 100) + "%"), " reach the end"),
+    el("span", {}, "simulated audience")));
+  main.append(sec1);
+
+  // ---- timeline
+  const sec2 = el("section", {class: "card"}, el("h2", {}, "Second by second"),
+    el("p", {class: "lead"}, "Click any chart to jump the video there. Hatched = clip edges and model window joins, where the prediction is less reliable. Ticks along the bottom are cuts."));
+  main.append(sec2);
+  sec2.append(el("div", {class: "ctitle"}, el("b", {}, "Engagement index"), el("span", {}, "0 = average of the reference set; flat stretches shaded, best moments marked")));
+  chart(sec2, {aria: "Engagement index over time", height: 190, unreliable: r.unreliable, cuts: r.cut_times,
+    series: [{values: S.engagement, color: "var(--s1)", width: 1, opacity: .35, tipLabel: "this second"},
+             {values: S.engagement_smooth, color: "var(--s1)", width: 2.2, tipLabel: "smoothed (3 s)"}],
+    bands: r.boring.map(b => ({start: b.start, end: b.end, fill: "var(--warning)", label: "flat"})),
+    markers: [...r.peaks.map(p => ({t: p.at, y: S.engagement_smooth[p.at], color: "var(--good)", label: "best"})),
+              ...r.drops.map(d => ({t: d.at + 1, y: S.engagement_smooth[d.at + 1], color: "var(--serious)", shape: "down"}))],
+    tipExtra: k => [el("div", {class: "r"}, el("s", {style: "background:var(--s3)"}), el("b", {}, Math.round(S.audience[k] * 100) + "%"), el("span", {}, "audience left")),
+      S.cuts[k] ? el("div", {class: "r"}, el("span", {}, "cut in this second")) : null].filter(Boolean)});
+  sec2.append(el("div", {class: "ctitle"}, el("b", {}, "Simulated audience"), el("span", {}, "share still watching")));
+  chart(sec2, {aria: "Simulated audience still watching", height: 140, yMin: 0, yMax: 1, yTicks: () => [0, .25, .5, .75, 1], yFmt: q => Math.round(q * 100) + "%",
+    series: [{values: S.audience, color: "var(--s3)", area: true, tipLabel: "still watching", tipFmt: z => Math.round(z * 100) + "%"}],
+    markers: [{t: Math.min(2, r.rows - 1), y: S.audience[Math.min(2, r.rows - 1)], color: "var(--s3)", label: Math.round(a.hold3 * 100) + "% at 3 s"}],
+    tipExtra: k => [el("div", {class: "r"}, el("span", {}, "swipe-away rate " + (S.swipe_rate[k] * 100).toFixed(1) + "% / s"))]});
+  // networks
+  sec2.append(el("div", {class: "ctitle"}, el("b", {}, "Brain areas"), el("span", {}, "vs the reference set (0 = average). Pick up to 4.")));
+  const chips = el("div", {class: "chips"}), netHost = el("div");
+  const drawNets = () => {
+    const idx = CHARTS.indexOf(netHost._c); if (idx >= 0) CHARTS.splice(idx, 1);
+    netHost.replaceChildren();
+    netHost._c = chart(netHost, {aria: "Predicted brain areas over time", height: 180, unreliable: r.unreliable, endLabels: true, right: 120,
+      series: NETS.filter(([key]) => shownNets.includes(key)).map(([key, c]) => ({values: S[key], color: c, label: r.labels[key]}))});
+    chips.replaceChildren(...NETS.map(([key, c]) => el("button", {class: "chip" + (shownNets.includes(key) ? " on" : ""), title: r.meanings[key],
+      onclick: () => { if (shownNets.includes(key)) shownNets = shownNets.filter(x => x !== key); else { shownNets.push(key); if (shownNets.length > 4) shownNets.shift(); } drawNets(); }},
+      el("s", {style: "background:" + c}), r.labels[key])));
+  };
+  sec2.append(chips, netHost); drawNets();
+  const two = el("div", {class: "cols", style: "grid-template-columns:1fr 1fr"});
+  const c1 = el("div"), c2 = el("div"); two.append(c1, c2); sec2.append(two);
+  c1.append(el("div", {class: "ctitle"}, el("b", {}, "Loudness"), el("span", {}, "dB, measured")));
+  chart(c1, {aria: "Loudness over time", height: 110, series: [{values: S.loudness, color: "var(--s2)", tipLabel: "dB", tipFmt: z => z.toFixed(1)}], yFmt: q => q.toFixed(0)});
+  c2.append(el("div", {class: "ctitle"}, el("b", {}, "Movement on screen"), el("span", {}, "pixel change, measured")));
+  chart(c2, {aria: "Movement over time", height: 110, yMin: 0, cuts: r.cut_times, series: [{values: S.motion.map(q => q == null ? null : q * 100), color: "var(--s7)", tipLabel: "movement", tipFmt: z => z.toFixed(1)}], yFmt: q => q.toFixed(0)});
+
+  // ---- issues and wins
+  const sec3 = el("section", {class: "card"}, el("h2", {}, "What's going wrong, and what works"),
+    el("p", {class: "lead"}, "Worst first. Click a time to watch that moment."));
+  const cols = el("div", {class: "cols"}), left = el("div"), right = el("div");
+  const times = ts => ts.map(([s0, s1]) => el("button", {class: "tbtn", onclick: () => seek(s0, true)}, s1 - s0 > 1.5 ? clock(s0) + "–" + clock(s1) : clock(s0)));
+  if (!r.issues.length) left.append(el("div", {class: "note"}, "No problems flagged."));
+  for (const i of r.issues) left.append(el("div", {class: "iss"}, sevTag(i.severity), el("div", {class: "tt"}, i.title), el("div", {class: "dd"}, i.detail),
+    i.fix ? el("div", {class: "fx"}, el("b", {}, "Try: "), i.fix) : null, el("div", {}, times(i.times))));
+  if (!r.wins.length) right.append(el("div", {class: "note"}, "Nothing stands out yet."));
+  for (const w of r.wins) right.append(el("div", {class: "iss"}, sevTag("good"), el("div", {class: "tt"}, w.title), el("div", {class: "dd"}, w.detail), el("div", {}, times(w.times))));
+  cols.append(left, right); sec3.append(cols); main.append(sec3);
+
+  // ---- segments
+  if (r.segments && r.segments.length) {
+    const segLen = r.segments[0].end - r.segments[0].start;
+    const sec6 = el("section", {class: "card"}, el("h2", {}, "Part by part"),
+      el("p", {class: "lead"}, "The video in " + segLen + " s parts, rated against the rest of this video. Click a row to watch it."));
+    const tb = el("table", {class: "segs"});
+    tb.append(el("tr", {}, ...["", "Time", "Rating", "Engagement", "Viewers lost", "Cuts", "Movement", "Loudness", "Strongest", "Weakest", "Notes"].map(h => el("th", {}, h))));
+    const RT = {strong: ["good", "Strong"], ok: ["info", "OK"], weak: ["warning", "Weak"]};
+    for (const g of r.segments) {
+      const [kind, lbl] = RT[g.rating];
+      const notes = [...g.tags, g.reliable ? null : "clip edge: less reliable"].filter(Boolean).join(", ");
+      tb.append(el("tr", {style: "cursor:pointer", onclick: () => seek(g.start, true)},
+        el("td", {}, g.frame ? el("img", {src: "/out/" + encodeURIComponent(r.name) + "/" + g.frame + "?" + Date.now(), alt: "", style: "height:44px;border-radius:6px;display:block"}) : ""),
+        el("td", {class: "num"}, clock(g.start) + "–" + clock(g.end)), el("td", {}, sevTag(kind, lbl)),
+        el("td", {class: "num"}, fmt(g.engagement, 2, true)), el("td", {class: "num"}, (g.lost * 100).toFixed(1) + "%"),
+        el("td", {class: "num"}, g.cuts), el("td", {class: "num"}, g.motion == null ? "–" : g.motion.toFixed(1)),
+        el("td", {class: "num"}, g.loudness == null ? "–" : g.loudness.toFixed(0) + " dB"),
+        el("td", {}, g.top, el("div", {class: "nt"}, fmt(g.top_z, 2, true))), el("td", {}, g.low, el("div", {class: "nt"}, fmt(g.low_z, 2, true))),
+        el("td", {}, el("span", {class: "nt"}, notes))));
+    }
+    sec6.append(el("div", {style: "overflow-x:auto"}, tb)); main.append(sec6);
+  }
+
+  // ---- brain profile
+  const sec4 = el("section", {class: "card"}, el("h2", {}, "Brain profile"),
+    el("p", {class: "lead"}, "Average predicted response of each area over the reliable part of the video, against the reference set. Right = more than usual."));
+  const prof = el("div", {class: "prof"});
+  const rows = r.metrics.filter(m => m.group === "Brain areas (vs reference)");
+  const mx = Math.max(1, ...rows.map(m => Math.abs(m.value)));
+  for (const m of rows) {
+    const w = Math.abs(m.value) / mx * 50, pos = m.value >= 0;
+    prof.append(el("div", {class: "lbl"}, m.name, el("span", {}, m.note)),
+      el("div", {class: "track"}, el("div", {class: "mid"}), el("i", {style: `left:${pos ? 50 : 50 - w}%;width:${Math.max(w, .4)}%;background:${pos ? "#eb6263" : "#338ced"}`})),
+      el("div", {class: "val"}, fmt(m.value, 2, true)));
+  }
+  sec4.append(prof); main.append(sec4);
+
+  // ---- all metrics
+  const sec5 = el("section", {class: "card"}, el("h2", {}, "All metrics"),
+    el("p", {class: "lead"}, "Compared with the other " + (LIB.length - 1) + " analysed videos in your library."));
+  const tb = el("table"); tb.append(el("tr", {}, el("th", {}, "Metric"), el("th", {}, "This video"), el("th", {}, "Library median"), el("th", {}, "Rank")));
+  let g = null;
+  for (const m of r.metrics) {
+    if (m.group !== g) { g = m.group; tb.append(el("tr", {class: "g"}, el("td", {colspan: 4}, g))); }
+    const others = LIB.filter(x => x.name !== r.name).map(x => x.values[m.key]).filter(q => q != null && isFinite(q)).sort((a, b) => a - b);
+    const med = others.length ? others[Math.floor(others.length / 2)] : null;
+    const above = m.value == null || !others.length ? null : others.filter(q => q < m.value).length;
+    const dec = m.decimals ?? 2, medText = med == null ? "–" : fmt(med, dec, m.signed) + (m.unit ? " " + m.unit : "");
+    tb.append(el("tr", {}, el("td", {}, m.name, m.note ? el("div", {class: "nt"}, m.note) : null), el("td", {class: "num"}, m.text),
+      el("td", {class: "num"}, medText),
+      el("td", {class: "num"}, above == null ? "–" : "above " + above + " of " + others.length)));
+  }
+  sec5.append(tb); main.append(sec5);
+
+  // ---- how it works
+  main.append(el("section", {class: "card about"}, el("h2", {}, "How this works, and its limits"),
+    el("p", {}, el("b", {}, "Brain response. "), "TRIBE v2 (Meta) predicts the fMRI response of an average viewer to the video and its sound, second by second, on the outer brain surface. It was trained on people watching films and TV. It is a prediction, not a scan, and it covers the cortex only: deep reward and emotion centres are not in it."),
+    el("p", {}, el("b", {}, "Engagement index. "), "Visual + focused attention + salience + sound & body networks, minus the mind-wandering (default mode) network, each measured against the reference set (" + r.reference_videos.join(", ") + "). It describes how locked-on the predicted brain is, not whether people will like or share."),
+    el("p", {}, el("b", {}, "Measured from the file. "), "Cuts, shot lengths, movement, brightness, colour, loudness, silence, tempo, beat lock (whether cuts land on the beat) and loop match are measured directly, not predicted."),
+    el("p", {}, el("b", {}, "Simulated audience. "), "A swipe-away rate per second: high in the first 3 s, then easing off, raised when the engagement index is low or nothing new has happened for a while. The constants are rules of thumb, not learned from real data."),
+    el("p", {}, el("b", {}, "Score and chance. "), "Score = 35% brain engagement + 25% hook + 25% audience + 15% craft. Until it is calibrated, the chance is a smooth function of that score. To make it a real probability, fill sim\\calibration.csv with your past reels and their real numbers (views, average watch time, skip rate) and run calibrate.py: it fits the weights to what actually worked for you."),
+    el("p", {}, el("b", {}, "Less reliable parts. "), "The first 4 s and last 3 s of a video (the model sees less context there) and the joins between its 100 s windows on long videos. They are hatched on the charts and ignored when finding flat stretches and drops.")));
+}
+
+// ---------------------------------------------------------------- 3D brain (same renderer as live.html)
+const canvas = $("brain"), gl = canvas.getContext("webgl", {antialias: true});
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+let hemis = null, middle = null, prog, attr, uni, NV = 0, ACT = null, ROWS = 0, loaded = -1;
+const HI = 0.5, VMAX = 1.0;
+const VS = `attribute vec3 p, n; attribute float s, a, b;
+uniform mat3 view, turn; uniform vec3 centre, shift; uniform vec2 scale; uniform float mixv, yoff;
+varying vec3 vn; varying float vs, va;
+void main(){ vec3 q = view * (turn * (p - centre) + centre + shift); vn = view * (turn * n); vs = s; va = mix(a, b, mixv);
+  gl_Position = vec4(q.x * scale.x, q.z * scale.y - yoff, q.y / 400.0, 1.0); }`;
+const FS = `precision mediump float; uniform float thr, vmax, hi; varying vec3 vn; varying float vs, va;
+vec3 hot(float t){ vec3 c = mix(vec3(.36,0.,0.), vec3(.85,0.,0.), clamp(t*4.,0.,1.)); c = mix(c, vec3(1.,.42,0.), clamp(t*4.-1.,0.,1.));
+  c = mix(c, vec3(1.,.82,0.), clamp(t*4.-2.,0.,1.)); return mix(c, vec3(1.,.98,.88), clamp(t*4.-3.,0.,1.)); }
+void main(){ vec3 n = normalize(vn);
+  float key = max(dot(n, normalize(vec3(-.35,-.8,.55))), 0.), fill = max(dot(n, normalize(vec3(.6,-.5,-.2))), 0.);
+  float grey = mix(.90, .58, smoothstep(-.35, .6, vs)); float act = (va * 2. - 1.) * vmax; float on = smoothstep(thr, thr + .035, act);
+  vec3 col = mix(vec3(grey), hot(clamp((act - thr) / (hi - thr), 0., 1.)), on);
+  float light = mix(.24 + .72*key + .18*fill, .70 + .30*key, on); gl_FragColor = vec4(col * light, 1.); }`;
+function buf(data, target) { target = target || gl.ARRAY_BUFFER; const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; }
+function normals(xyz, tri) {
+  const n = new Float32Array(xyz.length);
+  for (let i = 0; i < tri.length; i += 3) {
+    const a = tri[i] * 3, b = tri[i + 1] * 3, c = tri[i + 2] * 3;
+    const u = [0, 1, 2].map(k => xyz[b + k] - xyz[a + k]), w = [0, 1, 2].map(k => xyz[c + k] - xyz[a + k]);
+    const f = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    for (const j of [a, b, c]) for (let k = 0; k < 3; k++) n[j + k] += f[k];
+  }
+  return n;
+}
+async function initBrain() {
+  if (!gl) { $("sec").textContent = "WebGL is not available in this browser."; return; }
+  const M = await fetch("/api/mesh").then(x => x.json());
+  prog = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(prog, s);
+  }
+  gl.linkProgram(prog); gl.useProgram(prog);
+  attr = Object.fromEntries(["p", "n", "s", "a", "b"].map(k => [k, gl.getAttribLocation(prog, k)]));
+  uni = Object.fromEntries(["view", "turn", "centre", "shift", "scale", "mixv", "thr", "vmax", "hi", "yoff"].map(k => [k, gl.getUniformLocation(prog, k)]));
+  const raw = ["left", "right"].map(h => { const m = M[h]; return {xyz: new Float32Array(b64(m.xyz)), tri: new Uint16Array(b64(m.tri)), sulc: new Float32Array(b64(m.sulc))}; });
+  const cen = raw.map(r => { const lo = [1e9, 1e9, 1e9], top = [-1e9, -1e9, -1e9];
+    for (let i = 0; i < r.xyz.length; i++) { lo[i % 3] = Math.min(lo[i % 3], r.xyz[i]); top[i % 3] = Math.max(top[i % 3], r.xyz[i]); }
+    return lo.map((x, k) => (x + top[k]) / 2); });
+  middle = [0, 1, 2].map(k => (cen[0][k] + cen[1][k]) / 2);
+  hemis = raw.map((r, i) => { const xyz = r.xyz.slice(); for (let j = 0; j < xyz.length; j++) xyz[j] -= middle[j % 3];
+    const o = {count: xyz.length / 3, offset: NV, size: r.tri.length, centre: cen[i].map((x, j) => x - middle[j]),
+      p: buf(xyz), n: buf(normals(r.xyz, r.tri)), s: buf(r.sulc), a: gl.createBuffer(), b: gl.createBuffer(), tri: buf(r.tri, gl.ELEMENT_ARRAY_BUFFER)};
+    NV += o.count; return o; });
+}
+async function loadBrain(name) {
+  ACT = null; loaded = -1;
+  const ab = await fetch("/out/" + encodeURIComponent(name) + "/brain.bin").then(x => x.arrayBuffer());
+  if (CUR !== name) return;
+  ACT = new Uint8Array(ab); ROWS = ACT.length / NV;
+}
+const HOME = {close: [-1.8, 0.3], open: [0, 0.05]};
+let az = HOME.close[0], el_ = HOME.close[1], zoom = 1, openNow = 0, openTo = 0, goal = null, drag = null;
+function setOpen(o) { openTo = o; goal = [...HOME[o ? "open" : "close"]]; zoom = 1; $("openB").classList.toggle("on", !!o); $("closeB").classList.toggle("on", !o); }
+$("openB").onclick = () => setOpen(1); $("closeB").onclick = () => setOpen(0);
+canvas.onpointerdown = e => { drag = [e.clientX, e.clientY]; goal = null; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointerup = canvas.onpointercancel = () => drag = null;
+canvas.onpointermove = e => { if (!drag) return; az += (e.clientX - drag[0]) * .008; el_ = Math.max(-1.5, Math.min(1.5, el_ + (e.clientY - drag[1]) * .008)); drag = [e.clientX, e.clientY]; };
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoom = Math.max(.5, Math.min(3, zoom * Math.exp(-e.deltaY * .001))); }, {passive: false});
+const rz = t => [Math.cos(t), -Math.sin(t), 0, Math.sin(t), Math.cos(t), 0, 0, 0, 1];
+const rx = t => [1, 0, 0, 0, Math.cos(t), -Math.sin(t), 0, Math.sin(t), Math.cos(t)];
+const mul = (A, B) => [0, 1, 2].flatMap(r => [0, 1, 2].map(c => A[r * 3] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c]));
+const cols3 = M => new Float32Array([M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]);
+function bindA(loc, b, size, type, norm) { gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, type || gl.FLOAT, !!norm, 0, 0); }
+function drawBrain() {
+  if (!hemis) return;
+  const r = devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
+  if (canvas.width !== Math.round(W * r) || canvas.height !== Math.round(H * r)) { canvas.width = Math.round(W * r); canvas.height = Math.round(H * r); }
+  openNow += (openTo - openNow) * .12;
+  if (goal) { const turns = Math.round((az - goal[0]) / (2 * Math.PI)) * 2 * Math.PI; az += (goal[0] + turns - az) * .12; el_ += (goal[1] - el_) * .12;
+    if (Math.abs(goal[0] + turns - az) + Math.abs(goal[1] - el_) < .002) goal = null; }
+  gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(.098, .098, .098, 1); gl.enable(gl.DEPTH_TEST); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  // half-width / half-height of the scene in mm, tight so the brain fills the panel (labels sit above it)
+  const halfW = 92 + 88 * openNow, halfH = 74, s = zoom * Math.min(W / 2 / halfW, (H - 40) / 2 / halfH);
+  gl.uniform2f(uni.scale, s * 2 / W, s * 2 / H); gl.uniform1f(uni.yoff, 36 / H); gl.uniformMatrix3fv(uni.view, false, cols3(mul(rx(el_), rz(az))));
+  let mixv = 0;
+  if (ACT && ROWS) {
+    const t = Math.max(0, Math.min(ROWS - 1, v.currentTime - .5)), k = Math.floor(t); mixv = t - k;
+    if (k !== loaded) { const nx = Math.min(ROWS - 1, k + 1);
+      for (const h of hemis) for (const [nm, row] of [["a", k], ["b", nx]]) { gl.bindBuffer(gl.ARRAY_BUFFER, h[nm]);
+        gl.bufferData(gl.ARRAY_BUFFER, ACT.subarray(row * NV + h.offset, row * NV + h.offset + h.count), gl.DYNAMIC_DRAW); }
+      loaded = k; }
+  }
+  gl.uniform1f(uni.mixv, mixv); gl.uniform1f(uni.vmax, VMAX); gl.uniform1f(uni.hi, HI); gl.uniform1f(uni.thr, ACT ? +$("thr").value : 99);
+  hemis.forEach((h, i) => { const side = i ? 1 : -1;
+    gl.uniformMatrix3fv(uni.turn, false, cols3(rz(side * Math.PI / 2 * openNow))); gl.uniform3fv(uni.centre, h.centre); gl.uniform3f(uni.shift, side * 65 * openNow, 0, 0);
+    bindA(attr.p, h.p, 3); bindA(attr.n, h.n, 3); bindA(attr.s, h.s, 1);
+    if (loaded >= 0) { bindA(attr.a, h.a, 1, gl.UNSIGNED_BYTE, true); bindA(attr.b, h.b, 1, gl.UNSIGNED_BYTE, true); }
+    else { gl.disableVertexAttribArray(attr.a); gl.disableVertexAttribArray(attr.b); gl.vertexAttrib1f(attr.a, .5); gl.vertexAttrib1f(attr.b, .5); }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, h.tri); gl.drawElements(gl.TRIANGLES, h.size, gl.UNSIGNED_SHORT, 0); });
+}
+
+// ---------------------------------------------------------------- loop
+function tick() {
+  drawBrain();
+  if (REP) {
+    const t = Math.min(v.currentTime || 0, REP.rows);
+    for (const c of CHARTS) if (c.playhead && c.x) { const x = c.x(t); c.playhead.setAttribute("x1", x); c.playhead.setAttribute("x2", x); }
+    const s = Math.floor(t), edge = s < 4 || (REP.rows && t > REP.rows - 3);
+    $("sec").textContent = "Predicted brain activity · " + clock(t) + (edge ? " · clip edge, less reliable" : "");
+  }
+  $("thrv").textContent = (+$("thr").value).toFixed(2);
+  requestAnimationFrame(tick);
+}
+addEventListener("keydown", e => {
+  if (["INPUT", "BUTTON", "VIDEO"].includes(e.target.tagName) || !REP) return;
+  if (e.code === "Space") { e.preventDefault(); v.paused ? v.play() : v.pause(); }
+  if (e.code === "ArrowRight") { e.preventDefault(); v.currentTime += 1; }
+  if (e.code === "ArrowLeft") { e.preventDefault(); v.currentTime = Math.max(0, v.currentTime - 1); }
+});
+(async () => {
+  await initBrain().catch(e => { $("sec").textContent = "3D brain failed to load"; console.error(e); });
+  const r = await loadLibrary(false);
+  r.jobs.forEach(j => j.status === "done" && seenDone.add(j.id));
+  const want = decodeURIComponent(location.hash.slice(1));
+  const first = LIB.find(x => x.name === want) || LIB[0];
+  if (first) open(first.name);
+  tick();
+})();
+</script></body></html>

@@ -1,0 +1,25 @@
+# Media and model outputs (large, and the videos are not ours to publish)
+videos/
+out/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.npy
+*.npz
+
+# Meta's TRIBE v2 source, installed separately (see README)
+code/
+
+# Generated or per-machine files
+live.html
+live_data.js
+sim/mesh.json
+sim/jobs.json
+sim/speed.json
+sim/reference.json
+sim/calibration_model.json
+*_log.txt
+__pycache__/
+*.pyc

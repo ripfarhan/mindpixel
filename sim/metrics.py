@@ -1,0 +1,539 @@
+"""Turns the signals of one analysed video into a report: scores, a simulated audience, and a list of
+what works and what goes wrong, with timestamps.
+
+Usage: python metrics.py [analysis folder ...]      (no argument: every folder in out/)
+Writes report.json and brain.bin into each analysis folder.
+
+What is measured and what is guessed:
+- Brain signals are TRIBE v2 predictions for an average viewer (not a scan of real people).
+- Media signals (cuts, motion, loudness, beats...) are measured from the file.
+- The engagement index, the simulated audience and the scores are rules written on top of those.
+  They are NOT trained on real view counts yet; calibrate.py fits them to your own reels' stats.
+"""
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import signals as S  # noqa: E402
+
+SIM = Path(__file__).resolve().parent
+RUN = SIM.parent
+OUT = RUN / "out"
+REFERENCE = SIM / "reference.json"
+CALIBRATION = SIM / "calibration_model.json"
+EDGE_START, EDGE_END, WINDOW = 4, 3, 100  # seconds; TRIBE's input windows are 100 s long
+
+# The engagement index: networks that rise when a viewer is locked onto the screen and the sound,
+# minus the network that rises when the mind drifts away from what is in front of it.
+ENGAGE = {"visual": 1.0, "dorsal_attention": 1.0, "salience": 0.75, "somatomotor": 0.5, "default": -0.75}
+KEYS = ["visual", "somatomotor", "dorsal_attention", "salience", "limbic", "control", "default",
+        "faces", "motion", "language", "hearing", "strength", "change"]
+LABEL = {**{k: v for k, v in S.NETWORKS.values()}, **{k: v[0] for k, v in S.AREAS.items()},
+         "strength": "Overall brain drive", "change": "Brain pattern change"}
+MEANING = {
+    "visual": "how hard the visual system works on the frames",
+    "somatomotor": "body and sound areas: rhythm, movement, felt sound",
+    "dorsal_attention": "deliberate attention locked onto the screen",
+    "salience": "'this matters, look now' alarm",
+    "limbic": "emotional and value areas the model can see (cortex only)",
+    "control": "working through something: reading, following a story, problem solving",
+    "default": "attention turning inward, daydreaming; also storytelling and social thinking",
+    "faces": "faces, bodies and people",
+    "motion": "movement on screen",
+    "language": "speech and words",
+    "hearing": "hearing the sound itself",
+    "strength": "how strongly the whole cortex responds",
+    "change": "how much the brain's state changes second to second (novelty)",
+}
+
+
+# ---------------------------------------------------------------- helpers
+def smooth(x, w=3):
+    if len(x) < w:
+        return x.copy()
+    k = np.ones(w) / w
+    return np.convolve(np.pad(x, (w // 2, w // 2), mode="edge"), k, mode="valid")
+
+
+def runs(mask, min_len=1, merge_gap=0):
+    """[(start, end_exclusive)] of True runs, merging gaps of <= merge_gap."""
+    out, i, n = [], 0, len(mask)
+    while i < n:
+        if mask[i]:
+            j = i
+            while j < n and mask[j]:
+                j += 1
+            out.append([i, j])
+            i = j
+        else:
+            i += 1
+    merged = []
+    for r in out:
+        if merged and r[0] - merged[-1][1] <= merge_gap:
+            merged[-1][1] = r[1]
+        else:
+            merged.append(r)
+    return [tuple(r) for r in merged if r[1] - r[0] >= min_len]
+
+
+def clock(s):
+    s = max(0, int(round(s)))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def pct_rank(value, values):
+    v = [x for x in values if x is not None and np.isfinite(x)]
+    if not v:
+        return None
+    return float(100 * (np.sum(np.array(v) < value) + 0.5 * np.sum(np.array(v) == value)) / len(v))
+
+
+def clip01(x):
+    return float(min(1.0, max(0.0, x)))
+
+
+def reliable_mask(n):
+    m = np.ones(n, bool)
+    m[:EDGE_START] = False
+    m[max(0, n - EDGE_END):] = False
+    for b in range(WINDOW, n, WINDOW):  # jumps at TRIBE window starts are not about the video
+        m[max(0, b - 2):b + 2] = False
+    return m
+
+
+# ---------------------------------------------------------------- reference
+def build_reference(folders):
+    """Fixed yardstick: each video counts once, however long it is."""
+    per = {k: [] for k in KEYS}
+    for d in folders:
+        preds, atlas, _ = S.load_analysis(d)
+        b = S.brain_signals(preds, atlas)
+        ok = reliable_mask(len(preds))
+        for k in KEYS:
+            per[k].append(b[k][ok] if ok.any() else b[k])
+    ref = {}
+    for k in KEYS:
+        means = np.array([x.mean() for x in per[k]])
+        within = np.mean([x.var() for x in per[k]])
+        ref[k] = {"mean": float(means.mean()), "sd": float(math.sqrt(within + means.var()) + 1e-6)}
+    ref["_videos"] = [Path(d).name for d in folders]
+    REFERENCE.write_text(json.dumps(ref, indent=1))
+    return ref
+
+
+def load_reference():
+    """Your own reference (built with --build-reference) if there is one, else the shipped default
+    (statistics from 4 short reels; their videos are not part of the repo)."""
+    path = REFERENCE if REFERENCE.exists() else SIM / "reference.default.json"
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+# ---------------------------------------------------------------- audience simulation
+def simulate_audience(E, stale, n):
+    """Share of viewers still watching at the end of each second.
+
+    A swipe-away rate per second: high in the first 3 s (the scroll decision), then falling, the
+    way real retention curves flatten (people who stayed are committed). Pushed up when the
+    engagement index is low and when nothing new has happened for a while (capped).
+    The constants are rules of thumb for short-form feeds until calibrate.py replaces them.
+    """
+    cal = json.loads(CALIBRATION.read_text()) if CALIBRATION.exists() else {}
+    a = cal.get("audience", {})
+    early, late = a.get("early", 0.11), a.get("late", 0.035)
+    k_e, k_s = a.get("k_engage", 0.45), a.get("k_stale", 0.08)
+    alive, curve, hz = 1.0, [], []
+    for t in range(n):
+        base = early if t < 3 else late * ((t + 1) / 4) ** -0.5
+        e = min(2.0, max(-2.0, float(E[t])))
+        h = base * math.exp(-k_e * e + k_s * min(8.0, max(0.0, stale[t] - 2)))
+        h = min(h, 0.6)
+        alive *= 1 - h
+        curve.append(alive)
+        hz.append(h)
+    return np.array(curve), np.array(hz)
+
+
+# ---------------------------------------------------------------- the report
+def analyse(d, ref=None, library=None):
+    d = Path(d)
+    ref = ref or load_reference()
+    preds, atlas, info = S.load_analysis(d)
+    n = len(preds)
+    video = RUN / "videos" / info["video"]
+    if not video.exists():
+        video = Path(info.get("model_input", ""))
+    b = S.brain_signals(preds, atlas)
+    z = {k: (b[k] - ref[k]["mean"]) / ref[k]["sd"] for k in KEYS}
+    m, facts = S.media_signals(video, n)
+    vinfo = facts["info"]
+    duration = vinfo["duration"] or float(n)
+    ok = reliable_mask(n)
+    core = ok if ok.sum() >= 3 else np.ones(n, bool)
+
+    E = sum(w * z[k] for k, w in ENGAGE.items()) / sum(abs(w) for w in ENGAGE.values())
+    Es = smooth(E, 3)
+    # "staleness": seconds since anything new happened (a cut, a motion burst, a brain-state jump)
+    motion = np.nan_to_num(m["motion"], nan=np.nanmedian(m["motion"]) if np.isfinite(m["motion"]).any() else 0)
+    med_motion = float(np.median(motion)) if n else 0
+    new = (m["cuts"] > 0) | (motion > max(med_motion * 1.8, 0.02)) | (z["change"] > 0.5)
+    stale = np.zeros(n)
+    for t in range(n):
+        stale[t] = 0 if new[t] else (stale[t - 1] + 1 if t else 1)
+    alive, hazard = simulate_audience(E, stale, n)
+
+    # ---------- headline numbers
+    avg_watch = float(np.mean(np.r_[1.0, alive][:-1] + alive) / 2) if n else 0  # mean share watching
+    completion = float(alive[-1]) if n else 0
+    hold3 = float(alive[min(2, n - 1)]) if n else 0
+    mean_E = float(E[core].mean())
+    loud = m.get("loudness")
+    first_change = next((t for t in range(n) if new[t]), None)
+    first_cut = facts["cut_times"][0] if facts["cut_times"] else None
+
+    # ---------- events
+    lib_E = (library or {}).get("E_pool")
+    flat_level = float(np.percentile(lib_E, 30)) if lib_E is not None and len(lib_E) > 20 else -0.5
+    own_low = float(np.percentile(Es[core], 25)) if core.any() else 0
+    flat = ((Es < flat_level) | ((Es < own_low) & (stale >= 3))) & ok
+    boring = []
+    for s, e in runs(flat, min_len=3, merge_gap=1):
+        seg = slice(s, e)
+        why = []
+        if m["cuts"][seg].sum() == 0:
+            why.append(f"no cut for {e - s} s")
+        if np.nanmean(m["motion"][seg]) < med_motion * 0.7:
+            why.append("less movement than the rest of the video")
+        if z["visual"][seg].mean() < z["visual"][core].mean() - 0.3:
+            why.append("predicted visual response falls")
+        if z["dorsal_attention"][seg].mean() < z["dorsal_attention"][core].mean() - 0.3:
+            why.append("predicted attention falls")
+        if z["default"][seg].mean() > z["default"][core].mean() + 0.3:
+            why.append("mind-wandering network rises")
+        if loud is not None and np.nanstd(loud[seg]) < 1.0 and np.nanmean(m.get("onsets", np.zeros(n))[seg]) < 1:
+            why.append("sound stays flat, few musical hits")
+        lost = float(alive[s - 1] - alive[e - 1]) if s else float(1 - alive[e - 1])
+        boring.append({"start": s, "end": e, "why": why or ["predicted engagement is low here"],
+                       "depth": float(Es[seg].mean()), "viewers_lost": lost})
+    drops = []
+    d2 = np.r_[Es[2:] - Es[:-2], [0, 0]]
+    for t in np.argsort(d2)[:12]:
+        if d2[t] > -0.45 or not ok[t] or not ok[min(n - 1, t + 2)]:
+            continue
+        if any(abs(t - x["at"]) < 4 for x in drops):
+            continue
+        drops.append({"at": int(t), "size": float(d2[t])})
+    drops = sorted(drops[:4], key=lambda x: x["at"])
+    peaks = []
+    hi = np.percentile(Es[core], 85) if core.any() else 0
+    for t in np.argsort(Es)[::-1]:
+        if not ok[t] or Es[t] < hi or any(abs(t - p["at"]) < 5 for p in peaks):
+            continue
+        peaks.append({"at": int(t), "level": float(Es[t])})
+        if len(peaks) == 3:
+            break
+    peaks.sort(key=lambda p: p["at"])
+
+    # ---------- craft facts
+    cuts = np.array(facts["cut_times"])
+    shots = np.diff(np.r_[0, cuts, duration]) if duration else np.array([duration])
+    avg_shot = float(np.mean(shots))
+    longest = float(shots.max()) if len(shots) else duration
+    longest_at = float(np.r_[0, cuts][int(np.argmax(shots))]) if len(shots) else 0
+    vertical = vinfo["height"] > vinfo["width"] * 1.2
+    square = abs(vinfo["height"] - vinfo["width"]) <= 0.2 * max(vinfo["width"], 1)
+    bright = float(np.nanmean(m["brightness"]))
+    dark_share = float(np.nanmean(m["brightness"] < 0.12))
+    colour = float(np.nanmean(m["colourfulness"]))
+    silence = float(np.nanmean(m["silence"])) if "silence" in m else 1.0
+    loud_mean = float(np.nanmean(loud)) if loud is not None else None
+    loud_range = float(np.nanpercentile(loud, 95) - np.nanpercentile(loud, 10)) if loud is not None else None
+    first_sec_loud = float(loud[0]) if loud is not None and n else None
+    end_E = float(E[max(0, n - 5):].mean())
+
+    # ---------- scores (0-100)
+    s_brain = 100 * clip01(0.5 + mean_E / 2.0)
+    hook_brain = float(E[:3].mean()) if n >= 3 else mean_E
+    hook_parts = [
+        (0.45, clip01(0.5 + hook_brain / 2.0)),
+        (0.2, 1.0 if first_change is not None and first_change <= 1 else 0.5 if first_change is not None and first_change <= 3 else 0.0),
+        (0.2, 0.0 if first_sec_loud is None else clip01((first_sec_loud + 40) / 25)),
+        (0.15, clip01((float(np.nanmean(m["brightness"][:3])) - 0.05) / 0.2)),
+    ]
+    s_hook = 100 * sum(w * v for w, v in hook_parts)
+    s_ret = 100 * clip01((avg_watch - 0.15) / 0.5)
+
+    issues, wins = [], []
+
+    def issue(sev, title, detail, fix, times=None, weight=0):
+        issues.append({"severity": sev, "title": title, "detail": detail, "fix": fix,
+                       "times": times or [], "weight": weight})
+
+    def win(title, detail, times=None):
+        wins.append({"title": title, "detail": detail, "times": times or []})
+
+    # hook
+    if hook_brain < -0.25:
+        issue("critical", "Weak opening", f"Predicted engagement in the first 3 s is {hook_brain:+.2f}, "
+              f"below average. The first seconds decide the swipe.",
+              "Open on your strongest shot" + (f" (the peak at {clock(peaks[0]['at'])})" if peaks else "") +
+              ", start on motion or a face, and put a sound hit on frame one.", [[0, 3]], 18)
+    elif hook_brain > 0.35:
+        win("Strong opening", f"Predicted engagement in the first 3 s is {hook_brain:+.2f}, above average.", [[0, 3]])
+    if first_change is None or first_change > 2:
+        issue("serious", "Nothing changes at the start",
+              "No cut, motion burst or brain-state jump in the first 2 s.",
+              "Cut or move within the first second; a still opening reads as a still image in the feed.", [[0, 2]], 10)
+    if first_sec_loud is not None and first_sec_loud < -35:
+        issue("serious", "Silent or quiet start", f"First second is {first_sec_loud:.0f} dB.",
+              "Start the audio on frame one; quiet intros lose people with sound on.", [[0, 1]], 8)
+    if float(np.nanmean(m["brightness"][:3])) < 0.12:
+        issue("warning", "Dark opening", "The first 3 s are very dark; dark frames read as nothing in a bright feed.",
+              "Open on a brighter shot or lift exposure.", [[0, 3]], 5)
+    # boredom and drops
+    for bz in sorted(boring, key=lambda x: -x["viewers_lost"])[:4]:
+        sev = "serious" if bz["viewers_lost"] > 0.05 else "warning"
+        issue(sev, f"Flat stretch {clock(bz['start'])}-{clock(bz['end'])}",
+              "Predicted engagement sags here: " + "; ".join(bz["why"]) +
+              f". About {bz['viewers_lost'] * 100:.0f}% of the simulated viewers leave in this stretch.",
+              "Trim it, cut to a new angle, add a text beat or a sound hit, or move a stronger moment here.",
+              [[bz["start"], bz["end"]]], 9 if sev == "serious" else 5)
+    for dr in drops:
+        issue("warning", f"Sudden drop at {clock(dr['at'])}",
+              f"Predicted engagement falls by {-dr['size']:.2f} within 2 s.",
+              "Check what changes at this moment (a weaker shot, a lull in the music, a slow transition).",
+              [[dr["at"], dr["at"] + 2]], 4)
+    if peaks:
+        win("Best moments", ", ".join(clock(p["at"]) for p in peaks) +
+            " are where predicted engagement peaks. Good candidates for the cover frame or the opening.",
+            [[p["at"], p["at"] + 2] for p in peaks])
+    # length and pacing
+    if duration > 90:
+        issue("serious", "Long for a reel", f"{clock(duration)} long. The simulated audience keeps "
+              f"{completion * 100:.0f}% to the end.", "Cut a shorter version; most short-form viewers decide in seconds.",
+              weight=8)
+    elif duration > 45 and completion < 0.2:
+        issue("warning", "Few reach the end", f"Only {completion * 100:.0f}% of the simulated audience reaches the end.",
+              "Tighten the middle or end sooner.", weight=5)
+    if longest > 6 and len(cuts) > 0:
+        issue("warning", f"Long shot at {clock(longest_at)}", f"One shot runs {longest:.1f} s without a cut.",
+              "Unless it is the best shot, split it or speed it up.", [[longest_at, longest_at + longest]], 4)
+    if len(cuts) == 0 and duration > 8:
+        issue("info", "One continuous shot", "No hard cuts found. Fine for a one-take or glitch piece, "
+              "but every second has to earn its place on motion and sound alone.", "", weight=0)
+    if "beat_lock" in facts:
+        if facts["beat_lock"] > 0.7:
+            win("Cut to the beat", f"Cuts land at the same point of the beat each time (lock {facts['beat_lock']:.2f}, "
+                f"random would be about {facts['beat_lock_chance']:.2f}).")
+        elif facts["beat_lock"] < max(0.35, facts["beat_lock_chance"] * 1.3) and facts.get("beat_strength", 0) > 0.3:
+            issue("warning", "Cuts ignore the music", f"The music has a clear beat ({facts['bpm']:.0f} BPM) but the cuts "
+                  f"do not follow it (lock {facts['beat_lock']:.2f}).", "Snap cuts to beats or bar starts.", weight=4)
+    # sound
+    if not vinfo["has_audio"]:
+        issue("serious", "No sound", "The video has no audio track. Sound-on viewers get nothing to latch onto.",
+              "Add music or sound design.", weight=10)
+    elif silence > 0.2:
+        issue("warning", "Lots of silence", f"{silence * 100:.0f}% of the video is near-silent.",
+              "Fill gaps with room tone, music or sound effects.", weight=4)
+    if loud_mean is not None and loud_mean < -28:
+        issue("warning", "Quiet mix", f"Average loudness {loud_mean:.0f} dB; it will play quieter than the videos around it.",
+              "Master to about -14 LUFS.", weight=3)
+    # picture
+    if not vertical and not square:
+        issue("serious", "Landscape video", f"{vinfo['width']}x{vinfo['height']}: in a vertical feed it fills about a "
+              "third of the screen.", "Export a 9:16 version (reframe or crop).", weight=8)
+    if dark_share > 0.3:
+        issue("warning", "Many dark frames", f"{dark_share * 100:.0f}% of the frames are very dark.",
+              "Lift shadows or swap the darkest shots.", weight=3)
+    # brain profile
+    if z["default"][core].mean() > 0.5:
+        issue("warning", "Mind-wandering stays high", "The default-mode network sits above average for most of the "
+              "video: the model expects attention to drift inward.",
+              "More change on screen, faces, text beats or a clearer story.", weight=5)
+    if z["faces"][core].mean() > 0.5:
+        win("People land", "Face and body areas respond above average.")
+    if mean_E > 0.4:
+        win("Holds attention overall", f"Average predicted engagement is {mean_E:+.2f}, above the reference set.")
+    if end_E > mean_E + 0.3:
+        win("Strong ending", "Engagement rises into the last seconds, good for rewatches.")
+    if facts.get("loop_similarity", 0) > 0.75:
+        win("Loops cleanly", "The last frame looks like the first, so an auto-replay feels seamless.")
+
+    # craft: penalties from the issues, flat stretches and drops capped so one long video
+    # is not punished twice (they already cost it in the audience score)
+    def cost(i):
+        return i["weight"] * (1.4 if i["severity"] in ("serious", "critical") else 1.0)
+    flat_cost = min(20.0, sum(cost(i) for i in issues if i["title"].startswith(("Flat stretch", "Sudden drop"))))
+    other = sum(cost(i) for i in issues if not i["title"].startswith(("Flat stretch", "Sudden drop")))
+    s_craft = max(0.0, 100 - flat_cost - other * 1.2)
+    total = 0.35 * s_brain + 0.25 * s_hook + 0.25 * s_ret + 0.15 * s_craft
+    features = {"brain": s_brain, "hook": s_hook, "retention": s_ret, "craft": s_craft, "total": total,
+                "mean_E": mean_E, "hook_E": hook_brain, "avg_watch": avg_watch, "completion": completion,
+                "duration": duration, "avg_shot": avg_shot, "default_z": float(z["default"][core].mean())}
+    chance, calibrated = hit_chance(features)
+    verdict = ("Strong: likely to work" if total >= 72 else "Promising" if total >= 60 else
+               "Mixed: fix the flagged parts" if total >= 47 else "Weak" if total >= 35 else "Likely to flop")
+
+    # ---------- detailed metric table
+    rows = []
+
+    def row(group, name, value, unit="", fmt="{:.2f}", note="", key=None):
+        import re
+        dec = re.search(r"\.(\d)f", fmt)
+        rows.append({"group": group, "name": name, "value": None if value is None else float(value),
+                     "text": "n/a" if value is None else fmt.format(value) + (f" {unit}" if unit else ""),
+                     "note": note, "key": key or name, "decimals": int(dec.group(1)) if dec else 2,
+                     "signed": "+" in fmt, "unit": unit})
+
+    row("Audience (simulated)", "Still watching after 3 s", hold3 * 100, "%", "{:.0f}", "the scroll decision", "hold3")
+    row("Audience (simulated)", "Average watch", avg_watch * 100, "% of the video", "{:.0f}", "", "avg_watch")
+    row("Audience (simulated)", "Average watch time", avg_watch * duration, "s", "{:.1f}", "", "watch_time")
+    row("Audience (simulated)", "Reach the end", completion * 100, "%", "{:.0f}", "", "completion")
+    row("Brain (predicted)", "Engagement index, average", mean_E, "", "{:+.2f}", "0 = reference average", "mean_E")
+    row("Brain (predicted)", "Engagement index, first 3 s", hook_brain, "", "{:+.2f}", "edge of clip: less reliable", "hook_E")
+    row("Brain (predicted)", "Engagement index, last 5 s", end_E, "", "{:+.2f}", "edge of clip: less reliable", "end_E")
+    row("Brain (predicted)", "Engagement swing", float(np.std(E[core])), "", "{:.2f}", "how much it rises and falls", "swing_E")
+    row("Brain (predicted)", "Time in flat stretches", sum(x["end"] - x["start"] for x in boring), "s", "{:.0f}", "", "flat_s")
+    for k in KEYS:
+        if k == "change":
+            continue
+        row("Brain areas (vs reference)", LABEL[k], float(z[k][core].mean()), "", "{:+.2f}", MEANING[k], "z_" + k)
+    row("Pacing", "Length", duration, "s", "{:.1f}", "", "duration")
+    row("Pacing", "Cuts", len(cuts), "", "{:.0f}", "", "cuts")
+    row("Pacing", "Average shot", avg_shot, "s", "{:.1f}", "", "avg_shot")
+    row("Pacing", "Longest shot", longest, "s", "{:.1f}", f"starts {clock(longest_at)}", "longest_shot")
+    row("Pacing", "First change on screen", first_change, "s", "{:.0f}", "cut, motion burst or brain jump", "first_change")
+    row("Pacing", "Movement", med_motion * 100, "", "{:.1f}", "average pixel change per frame, 0-100", "motion")
+    row("Pacing", "Loops back to start", facts.get("loop_similarity"), "", "{:.2f}", "1 = last frame matches first", "loop")
+    row("Sound", "Tempo", facts.get("bpm"), "BPM", "{:.0f}", "", "bpm")
+    row("Sound", "Beat strength", facts.get("beat_strength"), "", "{:.2f}", "0 = no steady beat, 1 = metronome", "beat")
+    row("Sound", "Cuts locked to the beat", facts.get("beat_lock"), "", "{:.2f}",
+        f"random cuts would give about {facts['beat_lock_chance']:.2f}" if "beat_lock_chance" in facts else "", "beat_lock")
+    row("Sound", "Average loudness", loud_mean, "dB", "{:.1f}", "", "loudness")
+    row("Sound", "Loudness range", loud_range, "dB", "{:.1f}", "dynamics", "loud_range")
+    row("Sound", "Near-silent", silence * 100, "%", "{:.0f}", "", "silence")
+    row("Picture", "Frame", None, note="vertical" if vertical else "square" if square else "landscape", key="frame")
+    rows[-1]["text"] = f"{vinfo['width']}x{vinfo['height']}"
+    row("Picture", "Brightness", bright * 100, "", "{:.0f}", "0-100", "brightness")
+    row("Picture", "Dark frames", dark_share * 100, "%", "{:.0f}", "", "dark")
+    row("Picture", "Colourfulness", colour * 100, "", "{:.0f}", "0-100", "colour")
+
+    # ---------- segments: the video in chunks, each rated, with a frame
+    seg_len = 3 if n <= 30 else 5 if n <= 90 else 10 if n <= 240 else 20
+    lo_E = float(np.percentile(Es[core], 33)) if core.any() else 0
+    hi_E = float(np.percentile(Es[core], 67)) if core.any() else 0
+    AREA_KEYS = ["visual", "dorsal_attention", "salience", "somatomotor", "faces", "language", "default"]
+    segments = []
+    from PIL import Image
+    for i, s in enumerate(range(0, n, seg_len)):
+        e = min(n, s + seg_len)
+        sl = slice(s, e)
+        e_mean = float(Es[sl].mean())
+        rel = bool(ok[sl].mean() >= 0.5)
+        rating = "strong" if e_mean >= max(hi_E, 0) else "weak" if (e_mean <= lo_E or e_mean < flat_level) else "ok"
+        zs = {k: float(z[k][sl].mean()) for k in AREA_KEYS if k != "default"}
+        top = max(zs, key=zs.get)
+        low = min(zs, key=zs.get)
+        tags = [x for x, hit in (("flat", any(b["start"] < e and b["end"] > s for b in boring)),
+                                 ("best moment", any(s <= p["at"] < e for p in peaks)),
+                                 ("drop", any(s <= dd["at"] + 1 < e for dd in drops))) if hit]
+        frame_file = None
+        fr, ft = facts.get("frames"), facts.get("frame_t")
+        if fr is not None and len(fr):
+            j = int(np.argmin(np.abs(ft - (s + e) / 2)))
+            Image.fromarray(fr[j]).save(d / f"seg_{i:02d}.jpg", quality=82)
+            frame_file = f"seg_{i:02d}.jpg"
+        segments.append({
+            "start": s, "end": e, "rating": rating, "reliable": rel, "engagement": e_mean,
+            "lost": float((alive[s - 1] if s else 1.0) - alive[e - 1]),
+            "cuts": int(m["cuts"][sl].sum()),
+            "motion": None if not np.isfinite(np.nanmean(m["motion"][sl])) else float(np.nanmean(m["motion"][sl]) * 100),
+            "loudness": None if loud is None or not np.isfinite(np.nanmean(loud[sl])) else float(np.nanmean(loud[sl])),
+            "mind_wandering": float(z["default"][sl].mean()),
+            "top": LABEL[top], "top_z": zs[top], "low": LABEL[low], "low_z": zs[low], "tags": tags, "frame": frame_file})
+
+    series = {
+        "engagement": E, "engagement_smooth": Es, "audience": alive, "swipe_rate": hazard,
+        **{"z_" + k: z[k] for k in KEYS},
+        "cuts": m["cuts"], "motion": m["motion"], "brightness": m["brightness"],
+        "loudness": m.get("loudness", np.full(n, np.nan)), "onsets": m.get("onsets", np.zeros(n)),
+        "stale": stale,
+    }
+    report = {
+        "name": d.name, "video": info["video"], "video_url": "/videos/" + info["video"], "rows": n,
+        "duration": duration, "padded": info.get("padded", False), "frame": vinfo,
+        "scores": {"total": total, "brain": s_brain, "hook": s_hook, "retention": s_ret, "craft": s_craft},
+        "verdict": verdict, "chance": chance, "calibrated": calibrated,
+        "audience": {"hold3": hold3, "avg_watch": avg_watch, "completion": completion,
+                     "watch_time": avg_watch * duration},
+        "issues": sorted(issues, key=lambda i: ["critical", "serious", "warning", "info"].index(i["severity"])),
+        "wins": wins, "boring": boring, "drops": drops, "peaks": peaks, "segments": segments,
+        "cut_times": facts["cut_times"], "metrics": rows, "features": features,
+        "series": {k: [None if not np.isfinite(x) else round(float(x), 4) for x in v] for k, v in series.items()},
+        "labels": {"z_" + k: LABEL[k] for k in KEYS}, "meanings": {"z_" + k: MEANING[k] for k in KEYS},
+        "unreliable": [[0, EDGE_START], [max(0, n - EDGE_END), n]] +
+                      [[b - 2, b + 2] for b in range(WINDOW, n, WINDOW)],
+        "reference_videos": ref["_videos"],
+    }
+    (d / "report.json").write_text(json.dumps(report))
+    if not (d / "thumb.jpg").exists():
+        import subprocess
+        subprocess.run([S.FF, "-v", "error", "-y", "-ss", f"{max(0.0, duration / 3):.2f}", "-i", str(video),
+                        "-frames:v", "1", "-vf", "scale=240:-2", str(d / "thumb.jpg")], check=False)
+    packed = np.clip(np.round((preds + 1) * 127.5), 0, 255).astype(np.uint8)  # -1..1 -> bytes
+    (d / "brain.bin").write_bytes(packed.tobytes())
+    return report
+
+
+def hit_chance(f):
+    """Chance the video does well. Uncalibrated: a smooth function of the total score.
+    Calibrated: a logistic model fitted by calibrate.py on your own reels' results."""
+    if CALIBRATION.exists():
+        c = json.loads(CALIBRATION.read_text())
+        if "weights" in c:
+            x = sum(c["weights"][k] * (f[k] - c["mean"][k]) / c["scale"][k] for k in c["weights"]) + c["bias"]
+            return 1 / (1 + math.exp(-x)), c.get("n", 0)
+    return 1 / (1 + math.exp(-(f["total"] - 55) / 8)), 0
+
+
+def library_pool(folders):
+    pool = []
+    for d in folders:
+        r = Path(d) / "report.json"
+        if r.exists():
+            rep = json.loads(r.read_text())
+            pool.append(rep["features"]["mean_E"])
+    # per-second pool of the engagement index from the reference set, for "flat" thresholds
+    E_pool = []
+    ref = load_reference()
+    for name in ref["_videos"]:
+        d = OUT / name
+        if (d / "preds.npy").exists():
+            preds, atlas, _ = S.load_analysis(d)
+            b = S.brain_signals(preds, atlas)
+            E = sum(w * (b[k] - ref[k]["mean"]) / ref[k]["sd"] for k, w in ENGAGE.items()) / sum(abs(w) for w in ENGAGE.values())
+            E_pool.extend(E[reliable_mask(len(E))].tolist())
+    return {"E_pool": np.array(E_pool), "video_means": pool}
+
+
+def all_analyses():
+    return [d for d in sorted(OUT.iterdir()) if (d / "preds.npy").exists()]
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--build-reference"]:  # metrics.py --build-reference "name" "name" ...
+        ref = build_reference([OUT / x for x in sys.argv[2:]])
+        for k in KEYS:
+            print(f"{k:18s} mean {ref[k]['mean']:+.3f}  sd {ref[k]['sd']:.3f}")
+        sys.exit(0)
+    folders = [Path(a) for a in sys.argv[1:]] or all_analyses()
+    lib = library_pool(all_analyses())
+    for d in folders:
+        r = analyse(d, library=lib)
+        print(f"{r['name']:40s} total {r['scores']['total']:5.1f}  brain {r['scores']['brain']:5.1f}  "
+              f"hook {r['scores']['hook']:5.1f}  retention {r['scores']['retention']:5.1f}  craft {r['scores']['craft']:5.1f}"
+              f"  watch {r['audience']['avg_watch'] * 100:4.0f}%  end {r['audience']['completion'] * 100:4.0f}%  "
+              f"issues {len(r['issues'])}  -> {r['verdict']}")

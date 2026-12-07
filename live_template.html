@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>TRIBE v2 local viewer</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ *{box-sizing:border-box}
+ html,body{margin:0;height:100%;background:#000;color:#f2f2f2;font:14px system-ui,"Segoe UI",sans-serif}
+ body{display:flex;flex-direction:column}
+ header{padding:12px 22px;border-bottom:1px solid #222;display:flex;gap:14px;align-items:baseline}
+ header b{font-size:17px} header span{color:#8a8a8a;font-size:12px}
+ main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1px;margin:12px;
+      border:1px solid #262626;border-radius:16px;overflow:hidden;background:#262626}
+ section{background:#000;min-height:0;min-width:0;position:relative;display:flex;flex-direction:column}
+ #brain{flex:1;min-height:0;width:100%;display:block;cursor:grab;touch-action:none}
+ #brain:active{cursor:grabbing}
+ .legend{position:absolute;top:16px;right:20px;width:190px;font-size:11px;color:#bbb;pointer-events:none}
+ .legend div{display:flex;justify-content:space-between}
+ .legend i{display:block;height:7px;border-radius:4px;margin:4px 0;background:linear-gradient(90deg,#5c0000,#d40000,#ff6a00,#ffd000,#fffbe0)}
+ .legend p{margin:0;text-align:center}
+ #sec{position:absolute;top:18px;left:20px;color:#8a8a8a;font-variant-numeric:tabular-nums}
+ .bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 16px}
+ .seg{display:flex;border:1px solid #333;border-radius:10px;padding:3px}
+ button{background:none;border:0;color:#ddd;font:inherit;cursor:pointer;border-radius:8px;padding:7px 16px}
+ button.on{background:#262626;color:#fff}
+ .round{border:1px solid #333;border-radius:22px;min-width:44px;height:44px;padding:0 12px}
+ input[type=range]{accent-color:#fff}
+ .bar label{color:#8a8a8a;font-size:12px;display:flex;gap:8px;align-items:center;margin-left:auto}
+ #list{display:flex;gap:10px;padding:14px 18px 4px;overflow-x:auto;flex:none}
+ #list button{flex:none;border:1px solid #333;border-radius:12px;padding:5px;display:flex;gap:10px;align-items:center;padding-right:14px}
+ #list button.on{border-color:#fff}
+ #list img{height:46px;width:70px;object-fit:cover;border-radius:8px}
+ .stage{flex:1;min-height:0;margin:10px 18px;border:1px solid #222;border-radius:14px;overflow:hidden}
+ video{width:100%;height:100%;object-fit:contain;display:block;cursor:pointer}
+ #scrub{flex:1;min-width:120px}
+ #time{color:#8a8a8a;font-size:12px;font-variant-numeric:tabular-nums}
+ #graphbox{display:none;padding:0 18px 12px} #graphbox.on{display:block}
+ #graph{width:100%;height:150px;display:block;cursor:pointer}
+ .keys{display:flex;gap:18px;font-size:12px;color:#bbb}
+ .keys s{text-decoration:none;display:inline-block;width:9px;height:9px;border-radius:5px;margin-right:6px}
+ @media(max-width:850px){main{grid-template-columns:1fr;grid-auto-rows:70vh;overflow:auto}}
+</style></head><body>
+<header><b>TRIBE v2</b><span>Local viewer. Predicted activity for an average brain, not a real scan. Second N = what is on screen at second N (the 5 s blood-flow lag is already removed). Values are z-scores of the BOLD signal. Drag the brain to rotate, scroll to zoom, space = play/pause, arrows = step 1 s.</span></header>
+<main>
+ <section>
+  <canvas id="brain" aria-label="3D brain showing predicted activity. Drag to rotate, scroll to zoom."></canvas>
+  <div id="sec"></div>
+  <div class="legend"><div><span>Low</span><span>High</span></div><i></i><p>Activity (z-score, white = 0.5 and above)</p></div>
+  <div class="bar">
+   <div class="seg"><button id="open">Open</button><button id="close" class="on">Close</button></div>
+   <div class="seg"><button id="reset">Reset view</button></div>
+   <label>Show activity above <input id="thr" type="range" min="0.03" max="0.35" step="0.01" value="0.12"><span id="thrv"></span></label>
+  </div>
+ </section>
+ <section>
+  <div id="list"></div>
+  <div class="stage"><video id="v" playsinline></video></div>
+  <div class="bar">
+   <button class="round" id="play">Play</button><button class="round" id="mute">Sound on</button>
+   <button class="round" id="speed">1×</button><button class="round" id="gbtn">Graph</button>
+   <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Video position"><span id="time"></span>
+  </div>
+  <div id="graphbox"><div class="keys" id="keys"></div><canvas id="graph"></canvas></div>
+ </section>
+</main>
+<script src="live_data.js"></script>
+<script>
+const D = window.TRIBE, $ = id => document.getElementById(id), v = $("v");
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+const canvas = $("brain"), gl = canvas.getContext("webgl", {antialias: true});
+if (!gl) $("sec").textContent = "WebGL is not available in this browser.";
+
+const VS = `attribute vec3 p, n; attribute float s, a, b;
+uniform mat3 view, turn; uniform vec3 centre, shift; uniform vec2 scale; uniform float mixv;
+varying vec3 vn; varying float vs, va;
+void main(){
+  vec3 q = view * (turn * (p - centre) + centre + shift);
+  vn = view * (turn * n); vs = s; va = mix(a, b, mixv);
+  gl_Position = vec4(q.x * scale.x, q.z * scale.y, q.y / 400.0, 1.0);
+}`;
+const FS = `precision mediump float; uniform float thr, vmax, hi; varying vec3 vn; varying float vs, va;
+vec3 hot(float t){
+  vec3 c = mix(vec3(.36,0.,0.), vec3(.85,0.,0.), clamp(t*4.,0.,1.));
+  c = mix(c, vec3(1.,.42,0.), clamp(t*4.-1.,0.,1.));
+  c = mix(c, vec3(1.,.82,0.), clamp(t*4.-2.,0.,1.));
+  return mix(c, vec3(1.,.98,.88), clamp(t*4.-3.,0.,1.));
+}
+void main(){
+  vec3 n = normalize(vn);
+  float key = max(dot(n, normalize(vec3(-.35,-.8,.55))), 0.), fill = max(dot(n, normalize(vec3(.6,-.5,-.2))), 0.);
+  float grey = mix(.90, .58, smoothstep(-.35, .6, vs));
+  float act = (va * 2. - 1.) * vmax;
+  float on = smoothstep(thr, thr + .035, act);
+  vec3 col = mix(vec3(grey), hot(clamp((act - thr) / (hi - thr), 0., 1.)), on);
+  float light = mix(.24 + .72*key + .18*fill, .70 + .30*key, on);
+  gl_FragColor = vec4(col * light, 1.);
+}`;
+
+function program() {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p); gl.useProgram(p); return p;
+}
+const prog = program();
+const attr = Object.fromEntries(["p","n","s","a","b"].map(k => [k, gl.getAttribLocation(prog, k)]));
+const uni = Object.fromEntries(["view","turn","centre","shift","scale","mixv","thr","vmax","hi"].map(k => [k, gl.getUniformLocation(prog, k)]));
+const HI = 0.5;  // z-score at which the colour scale saturates (white)
+const buffer = (data, target = gl.ARRAY_BUFFER) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
+
+function normals(xyz, tri) {
+  const n = new Float32Array(xyz.length);
+  for (let i = 0; i < tri.length; i += 3) {
+    const [a, b, c] = [tri[i]*3, tri[i+1]*3, tri[i+2]*3];
+    const u = [0,1,2].map(k => xyz[b+k]-xyz[a+k]), w = [0,1,2].map(k => xyz[c+k]-xyz[a+k]);
+    const f = [u[1]*w[2]-u[2]*w[1], u[2]*w[0]-u[0]*w[2], u[0]*w[1]-u[1]*w[0]];
+    for (const j of [a, b, c]) for (let k = 0; k < 3; k++) n[j+k] += f[k];
+  }
+  return n;
+}
+let NV = 0;  // total vertices; each hemisphere records where its vertices start
+const hemis = ["left", "right"].map(h => {
+  const m = D.mesh[h], xyz = new Float32Array(bytes(m.xyz)), tri = new Uint16Array(bytes(m.tri));
+  const count = xyz.length / 3, lo = [1e9,1e9,1e9], top = [-1e9,-1e9,-1e9];
+  for (let i = 0; i < xyz.length; i++) { lo[i%3] = Math.min(lo[i%3], xyz[i]); top[i%3] = Math.max(top[i%3], xyz[i]); }
+  const out = {count, offset: NV, size: tri.length, centre: lo.map((x, k) => (x + top[k]) / 2),
+    p: buffer(xyz), n: buffer(normals(xyz, tri)), s: buffer(new Float32Array(bytes(m.sulc))),
+    a: gl.createBuffer(), b: gl.createBuffer(), tri: buffer(tri, gl.ELEMENT_ARRAY_BUFFER)};
+  NV += count; return out;
+});
+const middle = [0,1,2].map(k => (hemis[0].centre[k] + hemis[1].centre[k]) / 2);
+
+// camera: az/el in radians, open 0..1. Close = right hemisphere from the side, front to the right.
+const HOME = {close: [-1.8, 0.3], open: [0, 0.05]};
+let az = HOME.close[0], el = HOME.close[1], zoom = 1, openNow = 0, openTo = 0, goal = null;
+function setOpen(o) {
+  openTo = o; goal = [...HOME[o ? "open" : "close"]]; zoom = 1;
+  $("open").classList.toggle("on", !!o); $("close").classList.toggle("on", !o);
+}
+$("open").onclick = () => setOpen(1); $("close").onclick = () => setOpen(0); $("reset").onclick = () => setOpen(openTo);
+let drag = null;
+canvas.onpointerdown = e => { drag = [e.clientX, e.clientY]; goal = null; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointerup = canvas.onpointercancel = () => drag = null;
+canvas.onpointermove = e => {
+  if (!drag) return;
+  az += (e.clientX - drag[0]) * 0.008; el = Math.max(-1.5, Math.min(1.5, el + (e.clientY - drag[1]) * 0.008));
+  drag = [e.clientX, e.clientY];
+};
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoom = Math.max(0.5, Math.min(3, zoom * Math.exp(-e.deltaY * 0.001))); }, {passive: false});
+
+const rz = t => [Math.cos(t), -Math.sin(t), 0, Math.sin(t), Math.cos(t), 0, 0, 0, 1];
+const rx = t => [1, 0, 0, 0, Math.cos(t), -Math.sin(t), 0, Math.sin(t), Math.cos(t)];
+const mul = (A, B) => [0,1,2].flatMap(r => [0,1,2].map(c => A[r*3]*B[c] + A[r*3+1]*B[3+c] + A[r*3+2]*B[6+c]));
+const cols = M => new Float32Array([M[0],M[3],M[6], M[1],M[4],M[7], M[2],M[5],M[8]]);
+
+let cur = null, act = null, loaded = -1;
+function upload(k) {
+  const next = Math.min(cur.rows - 1, k + 1), N = NV;
+  for (const h of hemis) for (const [name, row] of [["a", k], ["b", next]]) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, h[name]);
+    gl.bufferData(gl.ARRAY_BUFFER, act.subarray(row*N + h.offset, row*N + h.offset + h.count), gl.DYNAMIC_DRAW);
+  }
+  loaded = k;
+}
+function bind(loc, buf, size, type = gl.FLOAT, norm = false) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, type, norm, 0, 0);
+}
+function drawBrain() {
+  const r = window.devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
+  if (canvas.width !== Math.round(W*r) || canvas.height !== Math.round(H*r)) { canvas.width = Math.round(W*r); canvas.height = Math.round(H*r); }
+  openNow += (openTo - openNow) * 0.12;
+  if (goal) {
+    const turns = Math.round((az - goal[0]) / (2*Math.PI)) * 2*Math.PI;
+    az += (goal[0] + turns - az) * 0.12; el += (goal[1] - el) * 0.12;
+    if (Math.abs(goal[0] + turns - az) + Math.abs(goal[1] - el) < 0.002) goal = null;
+  }
+  gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(0, 0, 0, 1); gl.enable(gl.DEPTH_TEST);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  // half-width / half-height of the scene in mm
+  const halfW = 105 + 90 * openNow, halfH = 92, s = zoom * Math.min(W / 2 / halfW, H / 2 / halfH);
+  gl.uniform2f(uni.scale, s * 2 / W, s * 2 / H);
+  gl.uniformMatrix3fv(uni.view, false, cols(mul(rx(el), rz(az))));
+  // continuous time: row k belongs to the middle of second k
+  const t = Math.max(0, Math.min(cur.rows - 1, v.currentTime - 0.5)), k = Math.floor(t);
+  if (k !== loaded) upload(k);
+  gl.uniform1f(uni.mixv, t - k); gl.uniform1f(uni.vmax, D.vmax); gl.uniform1f(uni.hi, HI); gl.uniform1f(uni.thr, +$("thr").value);
+  hemis.forEach((h, i) => {
+    const side = i ? 1 : -1;
+    gl.uniformMatrix3fv(uni.turn, false, cols(rz(side * Math.PI / 2 * openNow)));
+    gl.uniform3fv(uni.centre, h.centre.map((x, j) => x - middle[j]));
+    // positions are re-centred on the middle of the whole brain
+    gl.uniform3f(uni.shift, side * 65 * openNow, 0, 0);
+    bind(attr.p, h.p, 3); bind(attr.n, h.n, 3); bind(attr.s, h.s, 1);
+    bind(attr.a, h.a, 1, gl.UNSIGNED_BYTE, true); bind(attr.b, h.b, 1, gl.UNSIGNED_BYTE, true);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, h.tri); gl.drawElements(gl.TRIANGLES, h.size, gl.UNSIGNED_SHORT, 0);
+  });
+}
+// centre the meshes once
+for (const [i, name] of ["left", "right"].entries()) {
+  const xyz = new Float32Array(bytes(D.mesh[name].xyz));
+  for (let j = 0; j < xyz.length; j++) xyz[j] -= middle[j % 3];
+  gl.bindBuffer(gl.ARRAY_BUFFER, hemis[i].p); gl.bufferData(gl.ARRAY_BUFFER, xyz, gl.STATIC_DRAW);
+}
+
+// video list and controls
+function select(i, autoplay) {
+  cur = D.videos[i]; act = new Uint8Array(bytes(cur.act)); loaded = -1; v.src = cur.src;
+  v.playbackRate = v.defaultPlaybackRate = rate;
+  [...$("list").children].forEach((b, j) => b.classList.toggle("on", i === j));
+  if (autoplay) v.play().catch(() => {});
+}
+let rate = 1;
+D.videos.forEach((x, i) => {
+  const b = document.createElement("button"), img = document.createElement("img");
+  img.src = x.thumb; img.alt = ""; b.append(img, document.createTextNode(x.name)); b.onclick = () => select(i, true); $("list").append(b);
+});
+const toggle = () => v.paused ? v.play() : v.pause();
+$("play").onclick = toggle; v.onclick = toggle;
+v.onplay = () => $("play").textContent = "Pause"; v.onpause = v.onemptied = () => $("play").textContent = "Play";
+$("mute").onclick = () => { v.muted = !v.muted; $("mute").textContent = v.muted ? "Sound off" : "Sound on"; };
+$("speed").onclick = () => { rate = rate === 1 ? 2 : rate === 2 ? 0.5 : 1; v.playbackRate = v.defaultPlaybackRate = rate; $("speed").textContent = rate + "×"; };
+$("gbtn").onclick = () => { $("graphbox").classList.toggle("on"); $("gbtn").classList.toggle("on"); };
+$("scrub").oninput = e => { if (v.duration) v.currentTime = e.target.value / 1000 * v.duration; };
+addEventListener("keydown", e => {
+  if (["INPUT", "BUTTON"].includes(e.target.tagName)) return;
+  if (e.code === "Space") { e.preventDefault(); toggle(); }
+  if (e.code === "ArrowRight") { e.preventDefault(); v.currentTime = Math.min(v.duration || 0, v.currentTime + 1); }
+  if (e.code === "ArrowLeft") { e.preventDefault(); v.currentTime = Math.max(0, v.currentTime - 1); }
+});
+
+const COLORS = {Visual: "#3987e5", Auditory: "#d95926", Frontal: "#199e70"}, graph = $("graph"), g = graph.getContext("2d"), L = 36;
+function drawGraph() {
+  if (!$("graphbox").classList.contains("on")) return;
+  const r = window.devicePixelRatio || 1, W = graph.clientWidth, H = graph.clientHeight;
+  if (graph.width !== Math.round(W*r)) { graph.width = Math.round(W*r); graph.height = Math.round(H*r); }
+  g.setTransform(r, 0, 0, r, 0, 0); g.clearRect(0, 0, W, H);
+  const all = Object.keys(COLORS).flatMap(n => cur.series[n]), lo = Math.min(0, ...all) - .02, hi = Math.max(0, ...all) + .02, end = cur.rows;
+  const x = t => L + t / end * (W - L - 4), y = q => 4 + (hi - q) / (hi - lo) * (H - 8);
+  g.fillStyle = "#1c1c1c";  // clip edges, where the prediction is less reliable
+  g.fillRect(x(0), 0, x(D.edge[0]) - x(0), H); g.fillRect(x(end - D.edge[1]), 0, x(end) - x(end - D.edge[1]), H);
+  g.font = "11px system-ui"; g.textAlign = "right"; g.fillStyle = "#8a8a8a"; g.lineWidth = 1;
+  for (let q = Math.ceil(lo * 10) / 10; q <= hi; q += .1) {
+    const z = Math.abs(q) < 1e-9; g.strokeStyle = z ? "#555" : "#222";
+    g.beginPath(); g.moveTo(L, y(q)); g.lineTo(W - 4, y(q)); g.stroke(); g.fillText((z ? 0 : q).toFixed(1), L - 6, y(q) + 4);
+  }
+  for (const n in COLORS) {
+    g.strokeStyle = COLORS[n]; g.lineWidth = 2; g.beginPath();
+    cur.series[n].forEach((q, k) => k ? g.lineTo(x(k + .5), y(q)) : g.moveTo(x(.5), y(q))); g.stroke();
+  }
+  const t = Math.min(v.currentTime, end), k = Math.min(end - 1, Math.floor(t));
+  g.strokeStyle = "#fff"; g.lineWidth = 1; g.beginPath(); g.moveTo(x(t), 0); g.lineTo(x(t), H); g.stroke();
+  const html = Object.keys(COLORS).map(n => `<span><s style="background:${COLORS[n]}"></s>${n} ${cur.series[n][k].toFixed(3)}</span>`).join("");
+  if ($("keys").innerHTML !== html) $("keys").innerHTML = html;
+}
+graph.onclick = e => { const b = graph.getBoundingClientRect(); v.currentTime = Math.max(0, (e.clientX - b.left - L) / (b.width - L - 4) * cur.rows); };
+
+const clock = s => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+function tick() {
+  drawBrain(); drawGraph();
+  if (v.duration) {
+    $("scrub").value = v.currentTime / v.duration * 1000;
+    $("time").textContent = clock(v.currentTime) + " / " + clock(v.duration);
+  }
+  const s = Math.floor(v.currentTime), edge = s < D.edge[0] || (v.duration && v.currentTime > v.duration - D.edge[1]);
+  $("sec").textContent = "second " + s + (edge ? " · clip edge, less reliable" : "");
+  $("thrv").textContent = (+$("thr").value).toFixed(2);
+  requestAnimationFrame(tick);
+}
+const wanted = new URLSearchParams(location.search), first = D.videos.length - 1;
+select(first, false);
+if (wanted.has("open")) { setOpen(1); openNow = 1; [az, el] = HOME.open; goal = null; }
+if (wanted.has("t")) v.addEventListener("loadedmetadata", () => v.currentTime = +wanted.get("t"), {once: true});
+if (wanted.has("graph")) $("gbtn").click();
+tick();
+</script></body></html>

@@ -1,0 +1,376 @@
+"""Reel Simulator: a local web app. Upload a video, TRIBE v2 predicts the average brain response on
+the GPU, metrics.py turns it into a report, the page shows it.
+
+Run:  D:\\tribe_run\\env\\Scripts\\python.exe sim\\server.py      then open http://localhost:8765
+Only listens on this computer (127.0.0.1).
+"""
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlparse
+
+SIM = Path(__file__).resolve().parent
+RUN = SIM.parent
+VIDEOS, OUT = RUN / "videos", RUN / "out"
+PY = sys.executable
+PORT = int(os.environ.get("SIM_PORT", 8765))
+GPU_FREE_MB = 10000  # wait for this much free GPU memory before starting TRIBE
+SPEED = SIM / "speed.json"  # measured seconds of work per second of video
+VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+
+sys.path.insert(0, str(SIM))
+import metrics as M  # noqa: E402
+import signals as S  # noqa: E402
+
+LOCK = threading.Lock()
+JOBS = []  # dicts, newest last
+WAKE = threading.Event()
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- jobs
+def speed():
+    try:
+        return json.loads(SPEED.read_text())
+    except Exception:
+        return {"per_second": 6.0, "fixed": 90.0, "runs": 0}
+
+
+def gpu_free_mb():
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+        return int(r.stdout.split()[0])
+    except Exception:
+        return None
+
+
+JOBS_FILE = SIM / "jobs.json"
+
+
+def save_jobs():
+    """Called with LOCK held. Unfinished jobs survive a restart."""
+    try:
+        JOBS_FILE.write_text(json.dumps(JOBS[-30:], indent=1))
+    except OSError:
+        pass
+
+
+def load_jobs():
+    try:
+        saved = json.loads(JOBS_FILE.read_text())
+    except Exception:
+        return
+    for j in saved:
+        if j["status"] in ("queued", "running") and (VIDEOS / j["video"]).exists():
+            j.update(status="queued", stage="Queued (resumed after restart)", detail="")
+            j.pop("started", None)
+        JOBS.append(j)
+    save_jobs()
+
+
+def set_job(job, **kw):
+    with LOCK:
+        job.update(kw)
+        if set(kw) - {"detail"}:
+            save_jobs()
+
+
+def run_job(job):
+    video = VIDEOS / job["video"]
+    info = S.probe(video)
+    pad = not (abs(info["width"] - info["height"]) <= 0.02 * max(info["width"], 1))
+    name = video.stem + (" pad" if pad else "")
+    sp = speed()
+    set_job(job, name=name, duration=info["duration"], padded=pad,
+            estimate=sp["fixed"] + sp["per_second"] * info["duration"])
+    while True:  # wait for the GPU (Blender renders can fill it)
+        free = gpu_free_mb()
+        if free is None or free >= GPU_FREE_MB:
+            break
+        set_job(job, stage="Waiting for the GPU", detail=f"{free / 1024:.1f} GB free, need {GPU_FREE_MB / 1024:.0f} GB")
+        time.sleep(15)
+    set_job(job, stage="Predicting brain response (TRIBE v2)", detail="loading the model", started=time.time())
+    args = [PY, "-u", str(RUN / "run_reel.py")] + (["--pad"] if pad else []) + [str(video)]
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    p = subprocess.Popen(args, cwd=RUN, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace", env=env)
+    tail = []
+    for raw in p.stdout:
+        for line in re.split(r"[\r\n]", raw):
+            line = line.strip()
+            if line:
+                tail = (tail + [line])[-40:]
+                set_job(job, detail=line[-160:])
+    p.wait()
+    out = OUT / name
+    if p.returncode or not (out / "preds.npy").exists():
+        err = (out / "error.txt").read_text() if (out / "error.txt").exists() else "\n".join(tail)
+        raise RuntimeError(err[-1500:])
+    took = time.time() - job["started"]
+    sp = speed()
+    runs = sp["runs"] + 1
+    sp["per_second"] = (sp["per_second"] * min(sp["runs"], 5) + max(1.0, (took - sp["fixed"]) / max(info["duration"], 1))) / (min(sp["runs"], 5) + 1)
+    sp["runs"] = runs
+    SPEED.write_text(json.dumps(sp))
+    set_job(job, stage="Measuring the edit, sound and picture", detail="")
+    rescore([out])
+
+
+def rescore(folders=None):
+    lib = M.library_pool(M.all_analyses())
+    for d in folders or M.all_analyses():
+        M.analyse(d, library=lib)
+
+
+def worker():
+    while True:
+        WAKE.wait(5)
+        WAKE.clear()
+        while True:
+            with LOCK:
+                job = next((j for j in JOBS if j["status"] == "queued"), None)
+                if job:
+                    job["status"] = "running"
+                    save_jobs()
+            if not job:
+                break
+            try:
+                log("job", job["video"])
+                run_job(job)
+                set_job(job, status="done", stage="Done", finished=time.time())
+                log("done", job["name"])
+            except Exception as e:
+                traceback.print_exc()
+                set_job(job, status="failed", stage="Failed", detail=str(e)[-600:], finished=time.time())
+
+
+# ---------------------------------------------------------------- library
+def library():
+    items = []
+    for d in M.all_analyses():
+        r = d / "report.json"
+        if not r.exists():
+            continue
+        rep = json.loads(r.read_text())
+        items.append({"name": d.name, "video": rep["video"], "duration": rep["duration"],
+                      "scores": rep["scores"], "verdict": rep["verdict"], "chance": rep["chance"],
+                      "calibrated": rep["calibrated"], "mtime": r.stat().st_mtime,
+                      "thumb": f"/out/{quote(d.name)}/thumb.jpg" if (d / "thumb.jpg").exists() else None,
+                      "values": {m["key"]: m["value"] for m in rep["metrics"] if m["value"] is not None}})
+    items.sort(key=lambda x: -(OUT / x["name"] / "preds.npy").stat().st_mtime)
+    return items
+
+
+MESH = None
+
+
+def mesh():
+    global MESH
+    if MESH is None:
+        f = SIM / "mesh.json"
+        if not f.exists():
+            sys.path.insert(0, str(RUN))
+            import live_view
+            f.write_text(json.dumps(live_view.mesh()))
+        MESH = f.read_bytes()
+    return MESH
+
+
+def safe_name(name):
+    stem, ext = os.path.splitext(os.path.basename(name))
+    stem = re.sub(r"[^\w\- .()]+", "_", stem).strip(" .") or "video"
+    ext = ext.lower() if ext.lower() in VIDEO_EXT else ".mp4"
+    cand, i = stem + ext, 2
+    while (VIDEOS / cand).exists() or (OUT / (Path(cand).stem)).exists() or (OUT / (Path(cand).stem + " pad")).exists():
+        cand, i = f"{stem} ({i}){ext}", i + 1
+    return cand
+
+
+# ---------------------------------------------------------------- http
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body=b"", ctype="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def file(self, path, base):
+        try:
+            path = path.resolve()
+            path.relative_to(base.resolve())
+        except Exception:
+            return self.send(403, "forbidden", "text/plain")
+        if not path.is_file():
+            return self.send(404, "not found", "text/plain")
+        size = path.stat().st_size
+        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        if rng and (m := re.match(r"bytes=(\d*)-(\d*)", rng)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = size - int(m.group(2))
+            end = min(end, size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            try:
+                while left > 0:
+                    chunk = f.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                pass
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        p = unquote(url.path)
+        if p in ("/", "/index.html"):
+            return self.file(SIM / "simulator.html", SIM)
+        if p == "/api/library":
+            with LOCK:
+                jobs = [dict(j) for j in JOBS]
+            now = time.time()
+            for j in jobs:
+                if j.get("started") and j["status"] == "running":
+                    j["elapsed"] = now - j["started"]
+            return self.send(200, {"items": library(), "jobs": jobs,
+                                   "reference": M.load_reference()["_videos"]})
+        if p == "/api/mesh":
+            return self.send(200, mesh())
+        if p.startswith("/videos/"):
+            return self.file(VIDEOS / p[len("/videos/"):], VIDEOS)
+        if p.startswith("/out/"):
+            rel = p[len("/out/"):]
+            if not rel.endswith((".json", ".bin", ".jpg", ".png", ".csv")):
+                return self.send(403, "forbidden", "text/plain")
+            return self.file(OUT / rel, OUT)
+        return self.send(404, "not found", "text/plain")
+
+    def do_POST(self):
+        p = unquote(urlparse(self.path).path)
+        if p == "/api/upload":
+            n = int(self.headers.get("Content-Length", 0))
+            raw = unquote(self.headers.get("X-Filename", "video.mp4"))
+            if Path(raw).suffix.lower() not in VIDEO_EXT:
+                self.rfile.read(n)
+                return self.send(400, {"error": "Please upload a video file (mp4, mov, webm, mkv, avi, m4v)."})
+            name = safe_name(raw)
+            tmp = VIDEOS / (name + ".part")
+            with open(tmp, "wb") as f:
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                tmp.unlink(missing_ok=True)
+                return self.send(400, {"error": "Upload was cut off."})
+            tmp.rename(VIDEOS / name)
+            info = S.probe(VIDEOS / name)
+            if not info["duration"] or not info["width"]:
+                (VIDEOS / name).unlink(missing_ok=True)
+                return self.send(400, {"error": "Could not read that file as a video."})
+            job = {"id": f"{time.time():.3f}", "video": name, "status": "queued", "stage": "Queued", "detail": "",
+                   "created": time.time(), "duration": info["duration"]}
+            with LOCK:
+                JOBS.append(job)
+                save_jobs()
+            WAKE.set()
+            log("uploaded", name, f"{n / 1e6:.1f} MB")
+            return self.send(200, job)
+        if p == "/api/rescore":
+            threading.Thread(target=rescore, daemon=True).start()
+            return self.send(200, {"ok": True})
+        if p in ("/api/job/remove", "/api/job/start"):
+            jid = unquote(urlparse(self.path).query.partition("id=")[2])
+            with LOCK:
+                job = next((j for j in JOBS if j["id"] == jid), None)
+                if not job or job["status"] == "running":
+                    return self.send(400, {"error": "Can't change a job that is running or gone."})
+                if p.endswith("remove"):
+                    JOBS.remove(job)  # only the queue entry; the video file stays in videos\
+                else:
+                    job.update(status="queued", stage="Queued", detail="")
+                save_jobs()
+            WAKE.set()
+            return self.send(200, {"ok": True})
+        return self.send(404, "not found", "text/plain")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return  # the browser dropped a video range request while seeking: normal
+        super().handle_error(request, client_address)
+
+
+def main():
+    VIDEOS.mkdir(exist_ok=True)
+    for f in VIDEOS.glob("*.part"):
+        f.unlink(missing_ok=True)
+    load_jobs()
+    missing = [d for d in M.all_analyses() if not (d / "report.json").exists()]
+    if missing:
+        log("scoring", len(missing), "analyses without a report")
+        rescore(missing)
+    threading.Thread(target=worker, daemon=True).start()
+    srv = Server(("127.0.0.1", PORT), Handler)
+    WAKE.set()
+    log(f"Reel Simulator on http://localhost:{PORT}  (Ctrl+C to stop)")
+    if "--no-browser" not in sys.argv:
+        webbrowser.open(f"http://localhost:{PORT}")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
