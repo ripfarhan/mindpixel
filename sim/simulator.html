@@ -37,6 +37,19 @@ h3{font-size:12px;font-weight:600;color:var(--ink2);margin:16px 4px 8px;text-tra
 .bar{height:4px;border-radius:2px;background:#2c2c2c;margin-top:8px;overflow:hidden}.bar i{display:block;height:100%;background:var(--s1);border-radius:2px}
 .media{position:sticky;top:16px}
 .card{background:var(--surface);border:1px solid var(--ring);border-radius:16px}
+.worst{margin-top:10px;font-size:13px}.worst span{color:var(--ink2)}
+.badge.proof{border-color:#7a5b00;color:var(--warning)}
+.rform{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:14px}
+.rform label{font-size:12px;color:var(--ink2);display:flex;flex-direction:column;gap:4px}
+.rform input{background:var(--surface2);border:1px solid var(--ring);color:var(--ink);border-radius:8px;padding:7px 9px;font:inherit;font-size:13px;min-width:0}
+.rform input:focus{outline:1px solid var(--ink2)}
+.rform .wide{grid-column:1/-1}
+.rbtns{display:flex;gap:8px;grid-column:1/-1;align-items:center}
+.rbtns button{background:var(--surface2);border:1px solid #3a3a3a;border-radius:8px;padding:7px 14px;font-size:13px}
+.rbtns button.pri{background:#efefef;color:#111;border-color:#efefef;font-weight:600}
+.calstat{margin-top:16px;padding:12px 14px;background:var(--surface2);border-radius:12px;font-size:13px;line-height:1.55}
+.calstat .nt{color:var(--ink2);font-size:12px}
+.cmp{margin-top:4px}
 .player{overflow:hidden;background:#000;border-radius:16px 16px 0 0}
 video{display:block;width:100%;max-height:52vh;background:#000}
 .mediactl{display:flex;gap:8px;align-items:center;padding:10px 12px;border-top:1px solid var(--ring)}
@@ -157,18 +170,20 @@ function icon(kind) {
   else { s.append(sv("circle", {cx: 7, cy: 7, r: 6, fill: "none", stroke: c, "stroke-width": 1.4}), sv("path", {d: "M7 6.2v4M7 4v.2", stroke: c, "stroke-width": 1.6, "stroke-linecap": "round"})); }
   return s;
 }
-const band = total => total >= 72 ? "good" : total >= 60 ? "good" : total >= 47 ? "warning" : total >= 35 ? "serious" : "critical";
+const band = verdict => ({Strong: "good", Promising: "info", Mixed: "warning", Weak: "serious"})[String(verdict).split(" ")[0]] || "critical";
 function sevTag(kind, text) { return el("span", {class: "sev", style: "color:" + STATUS[kind].c}, icon(kind), text || STATUS[kind].label); }
 
 // ---------------------------------------------------------------- library, jobs, upload
-let LIB = [], CUR = null, REP = null, pollT = null, seenDone = new Set(), uploads = [];
+let LIB = [], CUR = null, REP = null, pollT = null, seenDone = new Set(), uploads = [], LD = {results: {}, calibration: {}}, wasCal = false;
 async function loadLibrary(openNewest) {
   const r = await fetch("/api/library").then(x => x.json());
-  LIB = r.items; renderJobs(r.jobs); renderLib();
+  LIB = r.items; LD = r; renderJobs(r.jobs); renderLib();
+  if (wasCal && !r.calibrating && CUR) { toast("Calibration updated"); open(CUR); }
+  wasCal = r.calibrating; if (CUR && $("calstat")) renderCalStatus();
   for (const j of r.jobs) if (j.status === "done" && !seenDone.has(j.id)) {
     seenDone.add(j.id); if (openNewest !== false && j.name) { toast("Report ready: " + j.name); open(j.name); }
   }
-  const busy = r.jobs.some(j => j.status === "queued" || j.status === "running") || uploads.length;
+  const busy = r.jobs.some(j => j.status === "queued" || j.status === "running") || uploads.length || r.calibrating;
   clearTimeout(pollT); if (busy) pollT = setTimeout(loadLibrary, 2000);
   return r;
 }
@@ -176,7 +191,7 @@ function renderLib() {
   const box = $("lib"); box.replaceChildren();
   if (!LIB.length) box.append(el("div", {class: "note", style: "padding:4px"}, "Nothing analysed yet."));
   for (const x of LIB) {
-    const k = band(x.scores.total);
+    const k = band(x.verdict);
     box.append(el("button", {class: "item" + (x.name === CUR ? " on" : ""), onclick: () => open(x.name)},
       x.thumb ? el("img", {src: x.thumb + "?" + Math.round(x.mtime), alt: ""}) : el("div", {class: "ph"}),
       el("div", {class: "t"}, el("div", {class: "n", title: x.name}, x.name),
@@ -341,23 +356,100 @@ async function open(name) {
   render();
   loadBrain(name);
 }
+// ---------------------------------------------------------------- real results and calibration
+const RF = [["views", "Views", ""], ["reach", "Accounts reached", ""], ["avg_watch_seconds", "Average watch time", "s"], ["skip_rate", "Skip rate", "%"],
+  ["likes", "Likes", ""], ["comments", "Comments", ""], ["shares", "Shares", ""], ["saves", "Saves", ""], ["follows", "Follows", ""]];
+const median = xs => { const v = xs.filter(q => q != null && isFinite(q)).sort((a, b) => a - b); return v.length ? (v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2) : null; };
+function resultsCard(r) {
+  const saved = LD.results[r.name] || {}, a = r.audience, has = Object.keys(saved).length > 0;
+  const sec = el("section", {class: "card", id: "results"}, el("h2", {}, "Real results"),
+    el("p", {class: "lead"}, has ? "What actually happened on Instagram, next to what the simulator predicted. Positive 'off by' = the simulator was too optimistic."
+      : "Posted this reel? Copy its numbers from Instagram Insights (open the reel, View insights). Every reel you add is used to fit the simulator to your real audience and to test whether its scores predict anything."));
+  if (has) {
+    const tb = el("table", {class: "cmp"});
+    tb.append(el("tr", {}, ...["", "Simulator", "Real", "Simulator off by"].map(h => el("th", {}, h))));
+    const cmp = (name, sim, real, unit, dec, worseIfHigher) => {
+      const d = real == null ? null : sim - real, bad = d == null ? null : (worseIfHigher ? d < 0 : d > 0);
+      tb.append(el("tr", {}, el("td", {}, name), el("td", {class: "num"}, fmt(sim, dec) + unit), el("td", {class: "num"}, real == null ? "–" : fmt(real, dec) + unit),
+        el("td", {class: "num"}, d == null ? "–" : el("span", {style: "color:" + (Math.abs(d) < (unit === "%" ? 5 : 1.5) ? "var(--ink)" : bad ? "var(--serious)" : "var(--ink2)")},
+          (d > 0 ? "+" : "") + d.toFixed(dec) + unit + (Math.abs(d) < (unit === "%" ? 5 : 1.5) ? " (close)" : bad ? " (too optimistic)" : " (too pessimistic)")))));
+    };
+    cmp("Skipped in the first 3 s", 100 * (1 - a.hold3), saved.skip_rate, "%", 0, true);
+    cmp("Average watch time", a.watch_time, saved.avg_watch_seconds, " s", 1, false);
+    for (const [t, q] of saved.retention || []) { const k = Math.min(r.rows - 1, Math.max(0, Math.round(t) - 1)); cmp("Still watching at " + clock(t), 100 * r.series.audience[k], q, "%", 0, false); }
+    sec.append(tb);
+    const views = Object.values(LD.results).map(x => x.views), med = LD.calibration.median ?? median(views), facts = [];
+    if (saved.views && med && views.filter(q => q).length >= 3) facts.push(el("span", {}, el("b", {}, (saved.views / med).toFixed(2) + "×"), " your median views (" + Math.round(med).toLocaleString() + ")"));
+    if (saved.views) {
+      const inter = ["likes", "comments", "shares", "saves"].reduce((t, k) => t + (saved[k] || 0), 0);
+      if (inter) facts.push(el("span", {}, el("b", {}, (100 * inter / saved.views).toFixed(1) + "%"), " engagement (likes, comments, shares, saves per view)"));
+      if (saved.shares != null) facts.push(el("span", {}, el("b", {}, (1000 * saved.shares / saved.views).toFixed(1)), " shares per 1,000 views"));
+      if (saved.saves != null) facts.push(el("span", {}, el("b", {}, (1000 * saved.saves / saved.views).toFixed(1)), " saves per 1,000 views"));
+      if (saved.avg_watch_seconds) facts.push(el("span", {}, el("b", {}, Math.round(100 * saved.avg_watch_seconds / r.duration) + "%"), " of the video watched on average"));
+    }
+    if (facts.length) sec.append(el("div", {class: "aud"}, ...facts));
+  }
+  const inputs = RF.map(([k, lbl, unit]) => el("label", {}, lbl + (unit ? " (" + unit + ")" : ""),
+    el("input", {name: k, inputmode: "decimal", value: saved[k] ?? "", placeholder: k === "skip_rate" ? "e.g. 48" : k === "avg_watch_seconds" ? "e.g. 6.2" : ""})));
+  const ret = el("input", {name: "retention", value: (saved.retention || []).map(([t, q]) => t + " " + q).join(", "), placeholder: "e.g. 3 62, 10 40, 20 31, 41 22"});
+  const form = el("form", {class: "rform", onsubmit: e => {
+    e.preventDefault();
+    const data = {}; for (const i of form.querySelectorAll("input")) if (i.value.trim()) data[i.name] = i.value.trim();
+    saveResults(r.name, data);
+  }}, ...inputs, el("label", {class: "wide"}, "Retention graph (optional): seconds and % still watching, read off the graph in Insights", ret),
+    el("div", {class: "rbtns"}, el("button", {class: "pri", type: "submit"}, has ? "Update" : "Save real results"),
+      has ? el("button", {type: "button", onclick: () => saveResults(r.name, {})}, "Remove") : null,
+      el("span", {class: "nt", style: "color:var(--ink2);font-size:12px"}, "Saved on this computer only (sim\\results.json).")));
+  sec.append(form, el("div", {id: "calstat", class: "calstat"}));
+  setTimeout(renderCalStatus);
+  return sec;
+}
+async function saveResults(name, data) {
+  const x = await fetch("/api/results?name=" + encodeURIComponent(name), {method: "POST", body: JSON.stringify(data)});
+  const j = await x.json().catch(() => ({}));
+  if (!x.ok) return toast(j.error || "Could not save");
+  toast(Object.keys(j.saved || {}).length ? "Saved. Recalibrating on all your results…" : "Removed");
+  await loadLibrary(false); render();
+}
+function renderCalStatus() {
+  const box = $("calstat"); if (!box) return;
+  const c = LD.calibration || {}, n = Object.keys(LD.results || {}).length, f1 = v => v == null ? "n/a" : v.toFixed(1), out = [];
+  out.push(el("div", {}, el("b", {}, "Calibration: "), n + " reel" + (n === 1 ? "" : "s") + " with real results."));
+  if (c.fitted_audience) out.push(el("div", {}, "Audience fitted on " + c.audience_n + " reels. " + (c.audience_loo_error_s != null || c.audience_loo_skip_error != null
+      ? `On reels it had not seen: watch time off by ${f1(c.audience_loo_error_s)} s (default guesses: ${f1(c.audience_default_error_s)} s), skip rate off by ${f1(c.audience_loo_skip_error)} points (defaults: ${f1(c.audience_default_skip_error)}).`
+      : "It needs 4+ reels before it can be tested on reels it has not seen.")));
+  else out.push(el("div", {}, `Audience: still default guesses. Needs 3 reels with watch time, skip rate or retention (has ${c.audience_n || 0}).`));
+  if ((c.n || 0) >= (c.min_chance || 8) && c.loo_auc != null) out.push(el("div", {}, `Views: on reels it had not seen, it called above or below your median correctly ${Math.round(100 * c.loo_accuracy)}% of the time (AUC ${c.loo_auc.toFixed(2)}; 0.5 = coin flip). ` +
+      (c.trusted ? "Good enough to show a chance figure." : `Not good enough (needs ${c.min_auc}): no chance figure. The scores do not predict your views yet.`)));
+  else out.push(el("div", {}, `Views: needs ${c.min_chance || 8} reels with views before it can test whether the scores predict anything (has ${c.n || 0}).`));
+  if (LD.calibrating) out.push(el("div", {class: "nt"}, "Recalibrating and rescoring every video…"), ...(LD.cal_log || []).map(l => el("div", {class: "nt"}, l)));
+  box.replaceChildren(...out);
+}
 function render() {
   const r = REP, S = r.series, main = $("report"); CHARTS.length = 0; main.replaceChildren();
-  // ---- verdict
-  const k = band(r.scores.total);
+  // ---- verdict: strict, and never claims more than the evidence supports
+  const k = band(r.verdict), cal = r.calibration || {};
   const sec1 = el("section", {class: "card"});
+  const top = r.issues.find(i => i.severity === "critical" || i.severity === "serious");
+  const chanceLine = r.chance != null
+    ? el("div", {class: "chance"}, "Chance it beats your median reel: ", el("b", {}, Math.round(r.chance * 100) + "%"),
+        el("span", {class: "badge"}, "tested on " + cal.n + " of your reels, AUC " + (cal.auc ?? 0).toFixed(2)))
+    : el("div", {class: "chance"}, "Chance it works: ", el("b", {}, "not shown"),
+        el("span", {class: "badge proof"}, cal.n ? "the scores don't predict your views yet" : "not checked against real results"));
   sec1.append(el("div", {class: "verdict"},
     el("div", {class: "score"}, Math.round(r.scores.total), el("small", {}, "/100")),
     el("div", {}, el("div", {class: "vtitle", style: "color:" + STATUS[k].c}, icon(k), el("span", {style: "color:var(--ink)"}, r.verdict)),
-      el("div", {class: "chance"}, "Chance it works: ", el("b", {}, Math.round(r.chance * 100) + "%"),
-        el("span", {class: "badge"}, r.calibrated ? "calibrated on " + r.calibrated + " of your reels" : "uncalibrated guess")),
-      el("div", {class: "note"}, r.calibrated ? "Probability of beating your median reel, from a model fitted on your own results."
-        : "A rough guess from the score, not yet learned from real view counts. Calibrate it with your own reels' stats to make it a real probability (see How this works)."))));
+      chanceLine,
+      el("div", {class: "note"}, r.chance != null
+        ? "From a model fitted on your own reels and tested on reels it did not see."
+        : cal.n ? `Fitted on ${cal.n} reels with real results, but on reels it had not seen it predicted no better than AUC ${(cal.auc ?? 0).toFixed(2)} (0.5 = coin flip, needs 0.65). Until it does, a percentage would be made up.`
+                : "A percentage would be made up until the tool has been checked against your real results. Enter real numbers below for reels you have posted (8+ needed)."),
+      top ? el("div", {class: "worst"}, el("b", {}, "Biggest problem: "), top.title + ". ", el("span", {}, top.fix || "")) : null)));
   const tiles = el("div", {class: "tiles"});
-  const T = [["Hook", r.scores.hook, "first 3 s: brain response, first change, sound, light"],
-    ["Brain engagement", r.scores.brain, "average predicted engagement vs the reference set"],
-    ["Audience", r.scores.retention, "simulated average watch share"],
-    ["Craft", r.scores.craft, "pacing, sound, frame, flagged problems"]];
+  const T = [["Opening", r.scores.hook, "first second, measured: movement, a change, sound, first frame; plus brain at 4-7 s"],
+    ["Brain engagement", r.scores.brain, "predicted, vs the reference set: 60% average, 40% the weakest 5 s"],
+    ["Audience", r.scores.retention, "simulated average watch share" + (cal.fitted_audience ? " (fitted to your results)" : " (default guesses)")],
+    ["Craft", r.scores.craft, "pacing, sound, picture, flagged problems"]];
   for (const [kk, val, d] of T) tiles.append(el("div", {class: "tile"}, el("div", {class: "k"}, kk), el("div", {class: "v"}, Math.round(val)),
     el("div", {class: "bar"}, el("i", {style: "width:" + val + "%"})), el("div", {class: "d"}, d)));
   sec1.append(tiles);
@@ -365,8 +457,9 @@ function render() {
   sec1.append(el("div", {class: "aud"}, el("span", {}, el("b", {}, Math.round(a.hold3 * 100) + "%"), " still watching after 3 s"),
     el("span", {}, el("b", {}, Math.round(a.avg_watch * 100) + "%"), " average watch (" + a.watch_time.toFixed(1) + " s)"),
     el("span", {}, el("b", {}, Math.round(a.completion * 100) + "%"), " reach the end"),
-    el("span", {}, "simulated audience")));
+    el("span", {}, cal.fitted_audience ? "simulated, fitted to your real results" : "simulated with default guesses, not your data")));
   main.append(sec1);
+  main.append(resultsCard(r));
 
   // ---- timeline
   const sec2 = el("section", {class: "card"}, el("h2", {}, "Second by second"),
@@ -381,10 +474,11 @@ function render() {
               ...r.drops.map(d => ({t: d.at + 1, y: S.engagement_smooth[d.at + 1], color: "var(--serious)", shape: "down"}))],
     tipExtra: k => [el("div", {class: "r"}, el("s", {style: "background:var(--s3)"}), el("b", {}, Math.round(S.audience[k] * 100) + "%"), el("span", {}, "audience left")),
       S.cuts[k] ? el("div", {class: "r"}, el("span", {}, "cut in this second")) : null].filter(Boolean)});
-  sec2.append(el("div", {class: "ctitle"}, el("b", {}, "Simulated audience"), el("span", {}, "share still watching")));
+  sec2.append(el("div", {class: "ctitle"}, el("b", {}, "Simulated audience"), el("span", {}, "share still watching" + (((LD.results[r.name] || {}).retention || []).length ? "; orange dots = your real retention graph" : ""))));
   chart(sec2, {aria: "Simulated audience still watching", height: 140, yMin: 0, yMax: 1, yTicks: () => [0, .25, .5, .75, 1], yFmt: q => Math.round(q * 100) + "%",
     series: [{values: S.audience, color: "var(--s3)", area: true, tipLabel: "still watching", tipFmt: z => Math.round(z * 100) + "%"}],
-    markers: [{t: Math.min(2, r.rows - 1), y: S.audience[Math.min(2, r.rows - 1)], color: "var(--s3)", label: Math.round(a.hold3 * 100) + "% at 3 s"}],
+    markers: [{t: Math.min(2, r.rows - 1), y: S.audience[Math.min(2, r.rows - 1)], color: "var(--s3)", label: Math.round(a.hold3 * 100) + "% at 3 s"},
+              ...((LD.results[r.name] || {}).retention || []).map(([t, q]) => ({t: Math.min(r.rows - 1, Math.max(0, Math.round(t) - 1)), y: q / 100, color: "var(--s2)", label: "real " + Math.round(q) + "%"}))],
     tipExtra: k => [el("div", {class: "r"}, el("span", {}, "swipe-away rate " + (S.swipe_rate[k] * 100).toFixed(1) + "% / s"))]});
   // networks
   sec2.append(el("div", {class: "ctitle"}, el("b", {}, "Brain areas"), el("span", {}, "vs the reference set (0 = average). Pick up to 4.")));
@@ -477,8 +571,8 @@ function render() {
     el("p", {}, el("b", {}, "Brain response. "), "TRIBE v2 (Meta) predicts the fMRI response of an average viewer to the video and its sound, second by second, on the outer brain surface. It was trained on people watching films and TV. It is a prediction, not a scan, and it covers the cortex only: deep reward and emotion centres are not in it."),
     el("p", {}, el("b", {}, "Engagement index. "), "Visual + focused attention + salience + sound & body networks, minus the mind-wandering (default mode) network, each measured against the reference set (" + r.reference_videos.join(", ") + "). It describes how locked-on the predicted brain is, not whether people will like or share."),
     el("p", {}, el("b", {}, "Measured from the file. "), "Cuts, shot lengths, movement, brightness, colour, loudness, silence, tempo, beat lock (whether cuts land on the beat) and loop match are measured directly, not predicted."),
-    el("p", {}, el("b", {}, "Simulated audience. "), "A swipe-away rate per second: high in the first 3 s, then easing off, raised when the engagement index is low or nothing new has happened for a while. The constants are rules of thumb, not learned from real data."),
-    el("p", {}, el("b", {}, "Score and chance. "), "Score = 35% brain engagement + 25% hook + 25% audience + 15% craft. Until it is calibrated, the chance is a smooth function of that score. To make it a real probability, fill sim\\calibration.csv with your past reels and their real numbers (views, average watch time, skip rate) and run calibrate.py: it fits the weights to what actually worked for you."),
+    el("p", {}, el("b", {}, "Simulated audience. "), "A swipe-away rate per second. In the first 3 s it is set by the measured opening (the brain model is unreliable there); after that it eases off, and rises when the engagement index is low or nothing new has happened for a while. Until you enter real results, its constants are deliberately strict guesses (about half the viewers gone by 3 s for an average opening). With 3+ reels of real numbers it is fitted to them, and the box above shows how far off it is on reels it has not seen."),
+    el("p", {}, el("b", {}, "Score, verdict and chance. "), "Score = 30% opening + 30% brain engagement + 25% audience + 15% craft. The verdict bands are strict (Strong 80+, Promising 65+, Mixed 50+, Weak 35+), and real problems cap it: one serious problem holds it at Promising at best, two at Mixed, a critical one at Weak. No chance percentage is shown until a model fitted on at least 8 of your reels predicts reels it has not seen with AUC 0.65 or better. What it cannot see at all: what the video is about, the caption, the cover in your grid, trends, your audience, and the algorithm. A good score is not a promise; a flagged problem usually is a real one."),
     el("p", {}, el("b", {}, "Less reliable parts. "), "The first 4 s and last 3 s of a video (the model sees less context there) and the joins between its 100 s windows on long videos. They are hatched on the charts and ignored when finding flat stretches and drops.")));
 }
 

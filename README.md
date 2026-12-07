@@ -6,11 +6,15 @@ It runs locally on a Windows PC with an NVIDIA GPU. The brain predictions come f
 
 ## What you get per video
 
-- **Score and verdict:** a weighted mix of four parts.
-  - **Brain (35%):** how locked-on the predicted brain is.
-  - **Hook (25%):** the first 3 seconds.
-  - **Retention (25%):** simulated average watch share.
+- **Score and verdict:** strict on purpose, a weighted mix of four parts.
+  - **Opening (30%):** the first second, measured from the file (movement, a cut or burst of movement, sound from frame one, first-frame light and contrast), plus the predicted brain response at 4–7 s.
+  - **Brain (30%):** predicted engagement, 60% the average and 40% the weakest 5 seconds, so a dead stretch can't hide in an average.
+  - **Audience (25%):** simulated average watch share.
   - **Craft (15%):** flat stretches, drops, long shots, loudness and similar.
+
+  The bands are Strong 80+, Promising 65+, Mixed 50+ and Weak 35+. Real problems cap the verdict: one serious problem holds it at Promising, two at Mixed, a critical one at Weak.
+- **No made-up probability:** a "chance it works" figure only appears once a model fitted on at least 8 of your reels predicts reels it hasn't seen with AUC 0.65 or better.
+- **Real results:** each report has a box for the reel's Instagram Insights numbers (views, average watch time, skip rate, retention graph points, likes, shares, saves). The page shows predicted against real, and every save refits the simulator and re-tests it on reels it hasn't seen.
 - **Second-by-second charts:** an engagement index (visual, attention, salience and sound/body networks, minus the mind-wandering network), simulated audience, brain areas (faces, motion, language, hearing), loudness and movement.
 - **What's going wrong:** flat stretches, sudden drops, long shots, silence and weak openings. Each comes with timestamps you can click to jump to, plus a suggested fix. What works is listed too.
 - **Part by part:** the video split into segments, each rated strong, ok or weak.
@@ -41,15 +45,16 @@ It runs locally on a Windows PC with an NVIDIA GPU. The brain predictions come f
 
 ## Calibrate with real results
 
-Fill in `sim\calibration.csv` with your posted reels and their stats. The columns are: `video, views, avg_watch_seconds, skip_rate, likes, shares, saves, comments`.
+The easiest way is the **Real results** box on each report. Results are saved in `sim\results.json`, which stays on your computer and is in `.gitignore`.
 
-Then run:
+You can also fill in `sim\calibration.csv`, with the columns `video, views, reach, avg_watch_seconds, skip_rate, likes, comments, shares, saves, follows, retention`. Then run:
 
 ```
-python sim\calibrate.py --target views
+python sim\calibrate.py
 ```
 
-It fits the audience model once 5 or more reels have watch time, and the chance model once 8 or more have stats. It prints leave-one-out accuracy, so you can see whether the chance figure is worth trusting.
+- **Simulated audience:** fitted once 3 or more reels have a watch time, skip rate or retention points. With 4 or more, it reports how far off it is on reels it hasn't seen, next to how far off the default guesses were.
+- **Chance model:** "beats your median views", fitted from 8 reels. It is only shown when its unseen-reel AUC is 0.65 or more.
 
 ## Files
 

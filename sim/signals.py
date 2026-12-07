@@ -202,7 +202,35 @@ def media_signals(path, n):
     # does the end flow back into the start (good for loops/rewatches)?
     if vs["hist_first"] is not None:
         facts["loop_similarity"] = float(1 - 0.5 * np.abs(vs["hist_first"] - vs["hist_last"]).sum())
+    facts["open"] = opening(vs, a, cuts)
     return sec, facts
+
+
+def opening(vs, a, cuts, fps=10):
+    """The first second, measured from the file at frame level. The brain model is least reliable
+    here (it lacks context at the clip start), and this is where the swipe decision happens."""
+    t, mo = vs["t"], vs["motion"]
+    o = {}
+    first = mo[1:fps]
+    o["motion_1s"] = float(np.nanmean(first)) if np.isfinite(first).any() else 0.0
+    med = float(np.nanmedian(mo)) if np.isfinite(mo).any() else 0.0
+    burst = np.flatnonzero(np.nan_to_num(mo, nan=0) > max(2 * med, 0.03))
+    changes = ([float(cuts[0])] if len(cuts) else []) + ([float(t[burst[0]])] if len(burst) else [])
+    o["first_change_s"] = min(changes) if changes else None
+    o["first_cut_s"] = float(cuts[0]) if len(cuts) else None
+    k = slice(0, min(len(t), fps // 2))
+    o["brightness_0"] = float(vs["brightness"][k].mean()) if len(t) else 0.0
+    o["contrast_0"] = float(vs["contrast"][k].mean()) if len(t) else 0.0
+    o["colour_0"] = float(vs["colourfulness"][k].mean()) if len(t) else 0.0
+    if a is None:
+        o.update(sound_start_s=None, loud_0=None, first_hit_s=None)
+    else:
+        loud = np.flatnonzero(a["db"] > -35)
+        o["sound_start_s"] = float(a["t"][loud[0]]) if len(loud) else None
+        w = a["t"] < 0.5
+        o["loud_0"] = float(10 * np.log10(np.mean(10 ** (a["db"][w] / 10)) + 1e-12)) if w.any() else None
+        o["first_hit_s"] = float(a["onsets"][0]) if len(a["onsets"]) else None
+    return o
 
 
 def load_analysis(d):

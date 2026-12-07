@@ -29,6 +29,7 @@ VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 sys.path.insert(0, str(SIM))
 import metrics as M  # noqa: E402
+import calibrate as C  # noqa: E402
 import signals as S  # noqa: E402
 
 LOCK = threading.Lock()
@@ -174,6 +175,40 @@ def library():
     return items
 
 
+CAL = {"running": False, "again": False, "log": []}
+
+
+def calibrate_bg():
+    """Refit on all real results in the background; if more results arrive meanwhile, run again."""
+    with LOCK:
+        if CAL["running"]:
+            CAL["again"] = True
+            return
+        CAL.update(running=True, again=False, log=[])
+    try:
+        while True:
+            C.run(say=lambda *a: (CAL["log"].append(" ".join(map(str, a))), log("calibrate:", *a)))
+            with LOCK:
+                if not CAL["again"]:
+                    break
+                CAL.update(again=False, log=[])
+    except Exception:
+        CAL["log"].append("Calibration failed: " + traceback.format_exc()[-400:])
+        traceback.print_exc()
+    finally:
+        CAL["running"] = False
+
+
+def calibration_summary():
+    try:
+        c = json.loads(M.CALIBRATION.read_text(encoding="utf-8-sig"))
+    except Exception:
+        c = {}
+    keys = ["n", "trusted", "loo_auc", "loo_accuracy", "median", "audience_n", "audience_loo_error_s",
+            "audience_loo_skip_error", "audience_default_error_s", "audience_default_skip_error"]
+    return {k: c.get(k) for k in keys} | {"fitted_audience": "audience" in c, "min_chance": C.MIN_CHANCE, "min_auc": C.MIN_AUC}
+
+
 MESH = None
 
 
@@ -280,7 +315,9 @@ class Handler(BaseHTTPRequestHandler):
                 if j.get("started") and j["status"] == "running":
                     j["elapsed"] = now - j["started"]
             return self.send(200, {"items": library(), "jobs": jobs,
-                                   "reference": M.load_reference()["_videos"]})
+                                   "reference": M.load_reference()["_videos"], "results": C.load_results(),
+                                   "calibration": calibration_summary(), "calibrating": CAL["running"],
+                                   "cal_log": CAL["log"][-6:]})
         if p == "/api/mesh":
             return self.send(200, mesh())
         if p.startswith("/videos/"):
@@ -326,6 +363,31 @@ class Handler(BaseHTTPRequestHandler):
             WAKE.set()
             log("uploaded", name, f"{n / 1e6:.1f} MB")
             return self.send(200, job)
+        if p == "/api/results":
+            name = unquote(urlparse(self.path).query.partition("name=")[2])
+            if not (OUT / name / "report.json").exists():
+                return self.send(400, {"error": "No analysis with that name."})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except ValueError:
+                return self.send(400, {"error": "Bad data."})
+            clean = {k: C.num(body.get(k)) for k in C.FIELDS if C.num(body.get(k)) is not None}
+            if body.get("retention"):
+                pts = C.parse_retention(body["retention"])
+                if not pts:
+                    return self.send(400, {"error": "Retention: write pairs like 3 62, 10 40 (seconds, % still watching)."})
+                clean["retention"] = [[t, round(q * 100, 1)] for t, q in pts]
+            if clean.get("skip_rate") is not None and not 0 <= clean["skip_rate"] <= 100:
+                return self.send(400, {"error": "Skip rate is a percentage, 0-100."})
+            with LOCK:
+                res = C.load_results()
+                if clean:
+                    res[name] = clean
+                else:
+                    res.pop(name, None)
+                C.RESULTS.write_text(json.dumps(res, indent=1), encoding="utf-8")
+            threading.Thread(target=calibrate_bg, daemon=True).start()
+            return self.send(200, {"ok": True, "saved": clean})
         if p == "/api/rescore":
             threading.Thread(target=rescore, daemon=True).start()
             return self.send(200, {"ok": True})

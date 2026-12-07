@@ -133,23 +133,34 @@ def load_reference():
 
 
 # ---------------------------------------------------------------- audience simulation
-def simulate_audience(E, stale, n):
+AUDIENCE_DEFAULT = {"early": 0.2, "k_hook": 1.2, "late": 0.06, "k_engage": 0.45, "k_stale": 0.08}
+
+
+def audience_params():
+    cal = json.loads(CALIBRATION.read_text()) if CALIBRATION.exists() else {}
+    return {**AUDIENCE_DEFAULT, **cal.get("audience", {})}
+
+
+def simulate_audience(E, stale, n, hook01=0.5, p=None):
     """Share of viewers still watching at the end of each second.
 
-    A swipe-away rate per second: high in the first 3 s (the scroll decision), then falling, the
-    way real retention curves flatten (people who stayed are committed). Pushed up when the
-    engagement index is low and when nothing new has happened for a while (capped).
-    The constants are rules of thumb for short-form feeds until calibrate.py replaces them.
+    A swipe-away rate per second. First 3 s: set by the measured opening (hook01, 0-1), because the
+    brain model is unreliable at the clip start and that is where the scroll decision happens.
+    After that it eases off the way real retention curves flatten, pushed up when the engagement
+    index is low or nothing new has happened for a while.
+    Defaults are deliberately not generous (about half the viewers gone by 3 s for an average
+    opening, as on a typical short-form feed). They are guesses until calibrate.py fits them to
+    your real watch times, skip rates and retention graphs.
     """
-    cal = json.loads(CALIBRATION.read_text()) if CALIBRATION.exists() else {}
-    a = cal.get("audience", {})
-    early, late = a.get("early", 0.11), a.get("late", 0.035)
-    k_e, k_s = a.get("k_engage", 0.45), a.get("k_stale", 0.08)
+    p = p or audience_params()
+    early = p["early"] * math.exp(-p["k_hook"] * (hook01 - 0.5))
     alive, curve, hz = 1.0, [], []
     for t in range(n):
-        base = early if t < 3 else late * ((t + 1) / 4) ** -0.5
-        e = min(2.0, max(-2.0, float(E[t])))
-        h = base * math.exp(-k_e * e + k_s * min(8.0, max(0.0, stale[t] - 2)))
+        if t < 3:
+            h = early
+        else:
+            e = min(2.0, max(-2.0, float(E[t])))
+            h = p["late"] * ((t + 1) / 4) ** -0.5 * math.exp(-p["k_engage"] * e + p["k_stale"] * min(8.0, max(0.0, stale[t] - 2)))
         h = min(h, 0.6)
         alive *= 1 - h
         curve.append(alive)
@@ -183,7 +194,25 @@ def analyse(d, ref=None, library=None):
     stale = np.zeros(n)
     for t in range(n):
         stale[t] = 0 if new[t] else (stale[t - 1] + 1 if t else 1)
-    alive, hazard = simulate_audience(E, stale, n)
+    # ---------- the opening (measured from the file: the brain model is unreliable in the first 4 s)
+    op = facts.get("open", {})
+    fc = op.get("first_change_s")
+    after = E[EDGE_START:EDGE_START + 3] if n > EDGE_START + 1 else E
+    hook_brain = float(after.mean())  # the first reliable seconds: does the brain stay with it?
+    loud0, sound0 = op.get("loud_0"), op.get("sound_start_s")
+    hook_parts = {
+        # bars set from the spread of real reels: pixel change 0.01-0.36 in the first second,
+        # first-half-second loudness -23 to -11 dB, first-frame contrast 0.06-0.39
+        "movement in the first second": clip01(op.get("motion_1s", 0) / 0.25),
+        "something changes within 1 s": 1.0 if (fc is not None and fc <= 1) or op.get("motion_1s", 0) >= 0.15 else 0.4 if fc is not None and fc <= 2.5 else 0.0,
+        "sound from frame one": 0.0 if loud0 is None else clip01((loud0 + 30) / 16) * (1.0 if sound0 is not None and sound0 <= 0.3 else 0.5),
+        "first frame reads (light, contrast)": 0.5 * clip01((op.get("brightness_0", 0) - 0.1) / 0.35) + 0.5 * clip01((op.get("contrast_0", 0) - 0.05) / 0.25),
+        "brain stays with it after (4-7 s)": clip01(0.5 + hook_brain / 2.0),
+    }
+    hook_w = {"movement in the first second": 0.25, "something changes within 1 s": 0.2, "sound from frame one": 0.2,
+              "first frame reads (light, contrast)": 0.15, "brain stays with it after (4-7 s)": 0.2}
+    hook01 = sum(hook_w[k] * v for k, v in hook_parts.items())
+    alive, hazard = simulate_audience(E, stale, n, hook01)
 
     # ---------- headline numbers
     avg_watch = float(np.mean(np.r_[1.0, alive][:-1] + alive) / 2) if n else 0  # mean share watching
@@ -254,17 +283,16 @@ def analyse(d, ref=None, library=None):
     first_sec_loud = float(loud[0]) if loud is not None and n else None
     end_E = float(E[max(0, n - 5):].mean())
 
-    # ---------- scores (0-100)
-    s_brain = 100 * clip01(0.5 + mean_E / 2.0)
-    hook_brain = float(E[:3].mean()) if n >= 3 else mean_E
-    hook_parts = [
-        (0.45, clip01(0.5 + hook_brain / 2.0)),
-        (0.2, 1.0 if first_change is not None and first_change <= 1 else 0.5 if first_change is not None and first_change <= 3 else 0.0),
-        (0.2, 0.0 if first_sec_loud is None else clip01((first_sec_loud + 40) / 25)),
-        (0.15, clip01((float(np.nanmean(m["brightness"][:3])) - 0.05) / 0.2)),
-    ]
-    s_hook = 100 * sum(w * v for w, v in hook_parts)
-    s_ret = 100 * clip01((avg_watch - 0.15) / 0.5)
+    # ---------- scores (0-100). Strict on purpose: the weakest stretch counts, not only the average.
+    win5 = [float(Es[s:s + 5].mean()) for s in range(0, max(1, n - 4)) if ok[s:s + 5].all()]
+    worst_E = min(win5) if win5 else mean_E
+    worst_at = int(np.argmin([Es[s:s + 5].mean() if ok[s:s + 5].all() else 9 for s in range(0, max(1, n - 4))])) if win5 else 0
+    s_brain = 100 * (0.6 * clip01(0.5 + mean_E / 2.0) + 0.4 * clip01(0.5 + worst_E / 2.0))
+    s_hook = 100 * hook01
+    s_ret = 100 * clip01((avg_watch - 0.15) / 0.55)
+    tail_from = int(n * 2 / 3)
+    tail = Es[tail_from:max(tail_from + 1, n - EDGE_END)]
+    tail_E = float(tail.mean()) if len(tail) else mean_E
 
     issues, wins = [], []
 
@@ -275,26 +303,51 @@ def analyse(d, ref=None, library=None):
     def win(title, detail, times=None):
         wins.append({"title": title, "detail": detail, "times": times or []})
 
-    # hook
-    if hook_brain < -0.25:
-        issue("critical", "Weak opening", f"Predicted engagement in the first 3 s is {hook_brain:+.2f}, "
-              f"below average. The first seconds decide the swipe.",
-              "Open on your strongest shot" + (f" (the peak at {clock(peaks[0]['at'])})" if peaks else "") +
-              ", start on motion or a face, and put a sound hit on frame one.", [[0, 3]], 18)
-    elif hook_brain > 0.35:
-        win("Strong opening", f"Predicted engagement in the first 3 s is {hook_brain:+.2f}, above average.", [[0, 3]])
-    if first_change is None or first_change > 2:
+    # hook: judged on what is measured in the first second, plus the first reliable brain seconds
+    weak_parts = [k for k, v in hook_parts.items() if v < 0.4]
+    peak_hint = f" (your peak at {clock(peaks[0]['at'])})" if peaks else ""
+    if hook01 < 0.45:
+        issue("critical", "Weak opening", f"Opening score {hook01 * 100:.0f}/100. Weak: {', '.join(weak_parts) or 'everything is middling'}. "
+              f"Most viewers decide in the first 1-2 s; the simulation loses {(1 - alive[min(2, n - 1)]) * 100:.0f}% by 3 s.",
+              f"Open on your strongest moment{peak_hint}: movement or a face on frame one, sound on frame one, a cut inside the first second.",
+              [[0, 3]], 18)
+    elif hook01 < 0.6:
+        issue("serious", "Opening is only average", f"Opening score {hook01 * 100:.0f}/100. Weak: {', '.join(weak_parts) or 'nothing stands out'}. "
+              "Average openings get swiped; this is where most of the views are lost.",
+              f"Start on the most striking frame{peak_hint} and make the first second move and sound.", [[0, 3]], 10)
+    elif hook01 >= 0.75:
+        win("Strong opening", f"Opening score {hook01 * 100:.0f}/100: movement, change and sound arrive in the first second.", [[0, 3]])
+    if (fc is None or fc > 2.5) and op.get("motion_1s", 0) < 0.15:
         issue("serious", "Nothing changes at the start",
-              "No cut, motion burst or brain-state jump in the first 2 s.",
-              "Cut or move within the first second; a still opening reads as a still image in the feed.", [[0, 2]], 10)
-    if first_sec_loud is not None and first_sec_loud < -35:
-        issue("serious", "Silent or quiet start", f"First second is {first_sec_loud:.0f} dB.",
+              "No cut or burst of movement in the first 2.5 s." if fc is None else f"The first cut or burst of movement comes at {fc:.1f} s.",
+              "Cut or move within the first second; a still opening reads as a still image in the feed.", [[0, 3]], 10)
+    if loud0 is not None and (loud0 < -35 or (sound0 is not None and sound0 > 0.5)):
+        issue("serious", "Quiet or late sound at the start",
+              f"First half-second averages {loud0:.0f} dB" + (f"; sound starts at {sound0:.1f} s." if sound0 is not None else "; no clear sound yet."),
               "Start the audio on frame one; quiet intros lose people with sound on.", [[0, 1]], 8)
-    if float(np.nanmean(m["brightness"][:3])) < 0.12:
-        issue("warning", "Dark opening", "The first 3 s are very dark; dark frames read as nothing in a bright feed.",
-              "Open on a brighter shot or lift exposure.", [[0, 3]], 5)
+    if op.get("brightness_0", 1) < 0.12:
+        issue("warning", "Dark first frame", f"The first frame's brightness is {op['brightness_0'] * 100:.0f}/100; "
+              "dark frames read as nothing in a bright feed and make a weak cover.",
+              "Open on a brighter shot or lift exposure.", [[0, 1]], 5)
+    # the weakest stretch and the ending: an average can hide them, so they are judged on their own
+    ending_from = None
+    if win5 and worst_E < -0.75 and not any(b["start"] < worst_at + 5 and b["end"] > worst_at for b in boring):
+        issue("serious", f"Weakest 5 s: {clock(worst_at)}-{clock(worst_at + 5)}",
+              f"Predicted engagement averages {worst_E:+.2f} here, well below the reference. Viewers who reach this point are likely to leave here.",
+              "Cut it, shorten it, or replace it with a stronger shot.", [[worst_at, worst_at + 5]], 8)
+    if duration >= 15 and len(tail) >= 3 and tail_E < min(0.0, mean_E - 0.5):
+        good = [t for t in range(EDGE_START, tail_from + len(tail)) if ok[t] and Es[t] >= max(0.0, mean_E - 0.25)]
+        cut_at = (good[-1] + 1) if good else tail_from
+        ending_from = cut_at
+        dead = n - cut_at
+        issue("serious", "The ending loses them",
+              f"The last third averages {tail_E:+.2f} against {mean_E:+.2f} for the video as a whole: "
+              f"about the last {dead} s add little. A weak ending also kills rewatches, which feed the algorithm.",
+              f"End it around {clock(cut_at)}, or move a strong moment to the end so it loops.", [[cut_at, n]], 10)
     # boredom and drops
     for bz in sorted(boring, key=lambda x: -x["viewers_lost"])[:4]:
+        if ending_from is not None and bz["start"] >= ending_from - 2:
+            continue  # already covered by "The ending loses them"
         sev = "serious" if bz["viewers_lost"] > 0.05 else "warning"
         issue(sev, f"Flat stretch {clock(bz['start'])}-{clock(bz['end'])}",
               "Predicted engagement sags here: " + "; ".join(bz["why"]) +
@@ -302,6 +355,8 @@ def analyse(d, ref=None, library=None):
               "Trim it, cut to a new angle, add a text beat or a sound hit, or move a stronger moment here.",
               [[bz["start"], bz["end"]]], 9 if sev == "serious" else 5)
     for dr in drops:
+        if ending_from is not None and dr["at"] >= ending_from - 3:
+            continue
         issue("warning", f"Sudden drop at {clock(dr['at'])}",
               f"Predicted engagement falls by {-dr['size']:.2f} within 2 s.",
               "Check what changes at this moment (a weaker shot, a lull in the music, a slow transition).",
@@ -357,25 +412,46 @@ def analyse(d, ref=None, library=None):
         win("People land", "Face and body areas respond above average.")
     if mean_E > 0.4:
         win("Holds attention overall", f"Average predicted engagement is {mean_E:+.2f}, above the reference set.")
-    if end_E > mean_E + 0.3:
-        win("Strong ending", "Engagement rises into the last seconds, good for rewatches.")
+    if duration >= 15 and tail_E > mean_E + 0.3:
+        win("Strong ending", "Engagement rises through the last third, good for rewatches.")
     if facts.get("loop_similarity", 0) > 0.75:
         win("Loops cleanly", "The last frame looks like the first, so an auto-replay feels seamless.")
 
-    # craft: penalties from the issues, flat stretches and drops capped so one long video
-    # is not punished twice (they already cost it in the audience score)
+    # craft: penalties from the issues. Flat stretches and drops are capped, and opening problems are
+    # left out, because the audience and hook scores already pay for them.
+    OPENING = ("Weak opening", "Opening is only average", "Nothing changes at the start", "Quiet or late sound", "Dark first frame")
+
     def cost(i):
         return i["weight"] * (1.4 if i["severity"] in ("serious", "critical") else 1.0)
     flat_cost = min(20.0, sum(cost(i) for i in issues if i["title"].startswith(("Flat stretch", "Sudden drop"))))
-    other = sum(cost(i) for i in issues if not i["title"].startswith(("Flat stretch", "Sudden drop")))
+    other = sum(cost(i) for i in issues if not i["title"].startswith(("Flat stretch", "Sudden drop") + OPENING))
     s_craft = max(0.0, 100 - flat_cost - other * 1.2)
-    total = 0.35 * s_brain + 0.25 * s_hook + 0.25 * s_ret + 0.15 * s_craft
+    total = 0.3 * s_brain + 0.3 * s_hook + 0.25 * s_ret + 0.15 * s_craft
     features = {"brain": s_brain, "hook": s_hook, "retention": s_ret, "craft": s_craft, "total": total,
-                "mean_E": mean_E, "hook_E": hook_brain, "avg_watch": avg_watch, "completion": completion,
-                "duration": duration, "avg_shot": avg_shot, "default_z": float(z["default"][core].mean())}
-    chance, calibrated = hit_chance(features)
-    verdict = ("Strong: likely to work" if total >= 72 else "Promising" if total >= 60 else
-               "Mixed: fix the flagged parts" if total >= 47 else "Weak" if total >= 35 else "Likely to flop")
+                "mean_E": mean_E, "hook_E": hook_brain, "worst_E": worst_E, "tail_E": tail_E, "hook01": hook01,
+                "avg_watch": avg_watch, "completion": completion, "hold3": hold3,
+                "duration": duration, "log_duration": math.log(max(duration, 1.0)), "avg_shot": avg_shot,
+                "default_z": float(z["default"][core].mean()), **{"open_" + k: v for k, v in op.items() if v is not None}}
+    chance, calibrated, cal_info = hit_chance(features)
+    # Verdict: strict bands, and a real problem caps it however good the average looks.
+    bands = [(80, "Strong"), (65, "Promising"), (50, "Mixed"), (35, "Weak"), (-1, "Likely to flop")]
+    level = next(i for i, (lo, _) in enumerate(bands) if total >= lo)
+    caps = []
+    n_serious = sum(i["severity"] == "serious" for i in issues)
+    if any(i["severity"] == "critical" for i in issues):
+        caps.append((3, "a critical problem"))
+    if n_serious >= 2:
+        caps.append((2, f"{n_serious} serious problems"))
+    elif n_serious == 1:
+        caps.append((1, "a serious problem"))
+    capped_by = None
+    for cap, why in caps:
+        if level < cap:
+            level, capped_by = cap, why
+    verdict = bands[level][1]
+    if capped_by:
+        verdict += f" (held back by {capped_by})"
+    proven = bool(cal_info.get("trusted"))
 
     # ---------- detailed metric table
     rows = []
@@ -393,7 +469,16 @@ def analyse(d, ref=None, library=None):
     row("Audience (simulated)", "Average watch time", avg_watch * duration, "s", "{:.1f}", "", "watch_time")
     row("Audience (simulated)", "Reach the end", completion * 100, "%", "{:.0f}", "", "completion")
     row("Brain (predicted)", "Engagement index, average", mean_E, "", "{:+.2f}", "0 = reference average", "mean_E")
-    row("Brain (predicted)", "Engagement index, first 3 s", hook_brain, "", "{:+.2f}", "edge of clip: less reliable", "hook_E")
+    row("Opening (measured)", "Opening score", hook01 * 100, "/100", "{:.0f}", "first second, measured from the file", "hook01")
+    row("Opening (measured)", "Movement in the first second", op.get("motion_1s", 0) * 100, "", "{:.1f}", "pixel change per frame, 0-100", "open_motion")
+    row("Opening (measured)", "First cut or burst of movement", op.get("first_change_s"), "s", "{:.1f}", "", "open_change")
+    row("Opening (measured)", "Sound starts", op.get("sound_start_s"), "s", "{:.2f}", "first moment above -35 dB", "open_sound")
+    row("Opening (measured)", "Loudness, first half-second", op.get("loud_0"), "dB", "{:.0f}", "", "open_loud")
+    row("Opening (measured)", "First frame brightness", op.get("brightness_0", 0) * 100, "", "{:.0f}", "0-100", "open_bright")
+    row("Opening (measured)", "First frame contrast", op.get("contrast_0", 0) * 100, "", "{:.0f}", "0-100", "open_contrast")
+    row("Brain (predicted)", "Engagement index, 4-7 s", hook_brain, "", "{:+.2f}", "first reliable seconds after the opening", "hook_E")
+    row("Brain (predicted)", "Weakest 5 s", worst_E, "", "{:+.2f}", f"at {clock(worst_at)}", "worst_E")
+    row("Brain (predicted)", "Last third", tail_E, "", "{:+.2f}", "the ending", "tail_E")
     row("Brain (predicted)", "Engagement index, last 5 s", end_E, "", "{:+.2f}", "edge of clip: less reliable", "end_E")
     row("Brain (predicted)", "Engagement swing", float(np.std(E[core])), "", "{:.2f}", "how much it rises and falls", "swing_E")
     row("Brain (predicted)", "Time in flat stretches", sum(x["end"] - x["start"] for x in boring), "s", "{:.0f}", "", "flat_s")
@@ -466,7 +551,8 @@ def analyse(d, ref=None, library=None):
         "name": d.name, "video": info["video"], "video_url": "/videos/" + info["video"], "rows": n,
         "duration": duration, "padded": info.get("padded", False), "frame": vinfo,
         "scores": {"total": total, "brain": s_brain, "hook": s_hook, "retention": s_ret, "craft": s_craft},
-        "verdict": verdict, "chance": chance, "calibrated": calibrated,
+        "verdict": verdict, "chance": chance, "calibrated": calibrated, "proven": proven, "calibration": cal_info,
+        "hook_parts": [{"name": k, "value": v, "weight": hook_w[k]} for k, v in hook_parts.items()],
         "audience": {"hold3": hold3, "avg_watch": avg_watch, "completion": completion,
                      "watch_time": avg_watch * duration},
         "issues": sorted(issues, key=lambda i: ["critical", "serious", "warning", "info"].index(i["severity"])),
@@ -489,14 +575,20 @@ def analyse(d, ref=None, library=None):
 
 
 def hit_chance(f):
-    """Chance the video does well. Uncalibrated: a smooth function of the total score.
-    Calibrated: a logistic model fitted by calibrate.py on your own reels' results."""
+    """Chance the reel beats your median reel. Only given when calibrate.py has fitted a model on
+    your real results AND that model predicted reels it had not seen better than a coin flip by a
+    clear margin. Otherwise None: no number is better than a made-up one."""
+    info = {"trusted": False, "n": 0}
     if CALIBRATION.exists():
-        c = json.loads(CALIBRATION.read_text())
-        if "weights" in c:
-            x = sum(c["weights"][k] * (f[k] - c["mean"][k]) / c["scale"][k] for k in c["weights"]) + c["bias"]
-            return 1 / (1 + math.exp(-x)), c.get("n", 0)
-    return 1 / (1 + math.exp(-(f["total"] - 55) / 8)), 0
+        c = json.loads(CALIBRATION.read_text(encoding="utf-8-sig"))
+        info = {"trusted": bool(c.get("trusted")), "n": c.get("n", 0), "auc": c.get("loo_auc"),
+                "accuracy": c.get("loo_accuracy"), "watch_error_s": c.get("audience_loo_error_s"),
+                "skip_error": c.get("audience_loo_skip_error"), "audience_n": c.get("audience_n", 0),
+                "median_views": c.get("median")}
+        if "weights" in c and c.get("trusted"):
+            x = sum(c["weights"][k] * (f.get(k, c["mean"][k]) - c["mean"][k]) / c["scale"][k] for k in c["weights"]) + c["bias"]
+            return 1 / (1 + math.exp(-x)), c.get("n", 0), info
+    return None, 0, info
 
 
 def library_pool(folders):
