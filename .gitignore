@@ -25,3 +25,4 @@ __pycache__/
 *.pyc
 sim/results.json
 deleted/
+sim/ig/
