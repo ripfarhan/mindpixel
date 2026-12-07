@@ -428,6 +428,32 @@ async function saveResults(name, data) {
   toast(Object.keys(j.saved || {}).length ? "Saved. Recalibrating on all your results…" : "Removed");
   await loadLibrary(false); render();
 }
+let showAllDrivers = false;
+function driversCard(r) {
+  const c = LD.calibration || {}, D = c.drivers;
+  if (!D || !D.length) return null;
+  const clear = D.filter(d => d.clear), list = showAllDrivers ? D : clear.slice(0, 15);
+  const val = k => k.startsWith("s_") ? r.scores[k.slice(2)] : (r.metrics.find(m => m.key === k.slice(2)) || {}).value;
+  const sec = el("section", {class: "card"}, el("h2", {}, "What drives views"),
+    el("p", {class: "lead"}, `Learned from ${c.drivers_n} posted reels: which measurements separate the reels that did well (${c.drivers_target}) from the ones that didn't. ` +
+      `${clear.length} of ${D.length} measurements separate them clearly; about ${Math.round(D.length * 0.05)} would by luck alone, so trust the strong ones, not the borderline ones. ` +
+      "Each is tested on its own; it shows a link, not proof that changing it causes more views."));
+  const tb = el("table", {class: "mt"});
+  tb.append(el("tr", {}, ...["Measurement", "Hits (median)", "Misses (median)", "This video", "How clearly it separates"].map(h => el("th", {}, h))));
+  const f = (x, d) => x == null ? "–" : Math.abs(x) >= 100 ? Math.round(x).toLocaleString() : x.toFixed(Math.abs(x) >= 10 ? 1 : 2);
+  for (const d of list) {
+    const x = val(d.key), hiGood = d.auc >= 0.5, near = x == null ? null : Math.abs(x - d.hits) < Math.abs(x - d.misses);
+    const pct = q => (Math.abs(q - 0.5) * 200).toFixed(0);
+    tb.append(el("tr", {}, el("td", {}, d.name, el("div", {class: "nt"}, d.group + (hiGood ? " · higher went with more views" : " · lower went with more views"))),
+      el("td", {class: "num"}, f(d.hits) + (d.unit ? " " + d.unit : "")), el("td", {class: "num"}, f(d.misses) + (d.unit ? " " + d.unit : "")),
+      el("td", {class: "num"}, x == null ? "–" : el("span", {style: "color:" + (near == null ? "var(--ink)" : near ? "var(--good)" : "var(--serious)")}, f(x) + (near ? " (like hits)" : " (like misses)"))),
+      el("td", {}, el("div", {class: "msc"}, el("div", {class: "mbar"}, el("i", {style: `width:${Math.max(2, pct(d.auc))}%;background:${d.clear ? "var(--s1)" : "var(--ink3, #999)"}`})),
+        el("b", {}, "AUC " + Math.max(d.auc, 1 - d.auc).toFixed(2)), el("span", {class: "nt"}, d.clear ? " clear" : " could be luck")))));
+  }
+  sec.append(el("div", {style: "overflow-x:auto"}, tb),
+    el("button", {class: "chip", style: "margin-top:10px", onclick: () => { showAllDrivers = !showAllDrivers; render(); }}, showAllDrivers ? "Show only the clear ones" : `Show all ${D.length}`));
+  return sec;
+}
 function renderCalStatus() {
   const box = $("calstat"); if (!box) return;
   const c = LD.calibration || {}, n = Object.keys(LD.results || {}).length, f1 = v => v == null ? "n/a" : v.toFixed(1), out = [];
@@ -436,7 +462,8 @@ function renderCalStatus() {
       ? `On reels it had not seen: watch time off by ${f1(c.audience_loo_error_s)} s (default guesses: ${f1(c.audience_default_error_s)} s), skip rate off by ${f1(c.audience_loo_skip_error)} points (defaults: ${f1(c.audience_default_skip_error)}).`
       : "It needs 4+ reels before it can be tested on reels it has not seen.")));
   else out.push(el("div", {}, `Audience: still default guesses. Needs 3 reels with watch time, skip rate or retention (has ${c.audience_n || 0}).`));
-  if ((c.n || 0) >= (c.min_chance || 8) && c.loo_auc != null) out.push(el("div", {}, `Views: on reels it had not seen, it called above or below your median correctly ${Math.round(100 * c.loo_accuracy)}% of the time (AUC ${c.loo_auc.toFixed(2)}; 0.5 = coin flip). ` +
+  if ((c.n || 0) >= (c.min_chance || 8) && c.loo_auc != null) out.push(el("div", {}, `Views (${c.target || "views"}): on reels it had not seen, it called top half or bottom half correctly ${Math.round(100 * c.loo_accuracy)}% of the time (AUC ${c.loo_auc.toFixed(2)}; 0.5 = coin flip). ` +
+      (c.candidates ? `Scores model AUC ${c.candidates.scores.auc.toFixed(2)}, all-metrics model AUC ${c.candidates.metrics.auc.toFixed(2)}; using the ${c.model} model. ` : "") +
       (c.trusted ? "Good enough to show a chance figure." : `Not good enough (needs ${c.min_auc}): no chance figure. The scores do not predict your views yet.`)));
   else out.push(el("div", {}, `Views: needs ${c.min_chance || 8} reels with views before it can test whether the scores predict anything (has ${c.n || 0}).`));
   if (LD.calibrating) out.push(el("div", {class: "nt"}, "Recalibrating and rescoring every video…"), ...(LD.cal_log || []).map(l => el("div", {class: "nt"}, l)));
@@ -450,7 +477,7 @@ function render() {
   const top = r.issues.find(i => i.severity === "critical" || i.severity === "serious");
   const ci = r.calibration || {}, pc = q => Math.round(q * 100) + "%", rough = ci.kind !== "calibrated";
   const chanceLine = r.chance == null ? el("div", {class: "chance"}, "Chance it works: ", el("b", {}, "n/a"))
-    : el("div", {class: "chance"}, (rough ? "Rough chance it beats your median reel: " : "Chance it beats your median reel: "),
+    : el("div", {class: "chance"}, (rough ? "Rough chance it beats your median reel: " : (cal.target || "").includes("around") ? "Chance it beats the reels posted around it: " : "Chance it beats your median reel: "),
         el("b", {}, pc(r.chance)), el("span", {class: "range"}, " (" + pc(ci.low) + "–" + pc(ci.high) + ")"),
         el("span", {class: "badge" + (rough ? " proof" : "")}, rough ? "rough: not learned from your reels yet" : "learned from " + ci.n + " of your reels, AUC " + (ci.auc ?? 0).toFixed(2)));
   sec1.append(el("div", {class: "verdict"},
@@ -477,6 +504,7 @@ function render() {
     el("span", {}, cal.fitted_audience ? "simulated, fitted to your real results" : "simulated with default guesses, not your data")));
   main.append(sec1);
   main.append(resultsCard(r));
+  const dc = driversCard(r); if (dc) main.append(dc);
 
   // ---- timeline
   const sec2 = el("section", {class: "card"}, el("h2", {}, "Second by second"),

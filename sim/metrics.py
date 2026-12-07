@@ -585,6 +585,10 @@ def analyse(d, ref=None, library=None):
         "loudness": m.get("loudness", np.full(n, np.nan)), "onsets": m.get("onsets", np.zeros(n)),
         "stale": stale,
     }
+    # The learned chance model may use any measured metric, so give it the full table.
+    features.update({"m_" + r["key"]: r["value"] for r in rows if r["value"] is not None})
+    chance, calibrated, cal_info = hit_chance(features)
+    proven = bool(cal_info.get("trusted"))
     report = {
         "name": d.name, "video": info["video"], "video_url": "/videos/" + info["video"], "rows": n,
         "duration": duration, "padded": info.get("padded", False), "frame": vinfo,

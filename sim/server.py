@@ -22,6 +22,8 @@ from urllib.parse import quote, unquote, urlparse
 SIM = Path(__file__).resolve().parent
 RUN = SIM.parent
 VIDEOS, OUT = RUN / "videos", RUN / "out"
+VIDEOS.mkdir(exist_ok=True)
+OUT.mkdir(exist_ok=True)
 DELETED = RUN / "deleted"  # "deleted" analyses go here, not to oblivion
 PY = sys.executable
 PORT = int(os.environ.get("SIM_PORT", 8765))
@@ -66,7 +68,9 @@ JOBS_FILE = SIM / "jobs.json"
 def save_jobs():
     """Called with LOCK held. Unfinished jobs survive a restart."""
     try:
-        JOBS_FILE.write_text(json.dumps(JOBS[-30:], indent=1))
+        keep = [j for j in JOBS if j["status"] in ("queued", "running")]
+        done = [j for j in JOBS if j["status"] not in ("queued", "running")][-30:]
+        JOBS_FILE.write_text(json.dumps(sorted(keep + done, key=lambda j: j["created"]), indent=1))
     except OSError:
         pass
 
@@ -219,7 +223,8 @@ def calibration_summary():
     except Exception:
         c = {}
     keys = ["n", "trusted", "loo_auc", "loo_accuracy", "median", "audience_n", "audience_loo_error_s",
-            "audience_loo_skip_error", "audience_default_error_s", "audience_default_skip_error"]
+            "audience_loo_skip_error", "audience_default_error_s", "audience_default_skip_error",
+            "model", "target", "candidates", "drivers", "drivers_target", "drivers_n"]
     return {k: c.get(k) for k in keys} | {"fitted_audience": "audience" in c, "min_chance": C.MIN_CHANCE, "min_auc": C.MIN_AUC}
 
 
@@ -407,6 +412,22 @@ class Handler(BaseHTTPRequestHandler):
                 save_jobs()
             WAKE.set()
             log("uploaded", name, f"{n / 1e6:.1f} MB")
+            return self.send(200, job)
+        if p == "/api/enqueue":  # queue a video already inside videos/ (e.g. videos/zostel_train/x.mp4)
+            rel = unquote(urlparse(self.path).query.partition("video=")[2])
+            src = (VIDEOS / rel).resolve()
+            if VIDEOS.resolve() not in src.parents or src.suffix.lower() not in VIDEO_EXT or not src.exists():
+                return self.send(400, {"error": "No such video inside videos/."})
+            rel = src.relative_to(VIDEOS.resolve()).as_posix()
+            with LOCK:
+                if any(j["video"] == rel and j["status"] in ("queued", "running", "done") for j in JOBS) or \
+                        any((OUT / (src.stem + s) / "report.json").exists() for s in ("", " pad")):
+                    return self.send(200, {"skipped": rel})
+                job = {"id": f"{time.time():.3f}", "video": rel, "status": "queued", "stage": "Queued", "detail": "",
+                       "created": time.time(), "duration": S.probe(src)["duration"]}
+                JOBS.append(job)
+                save_jobs()
+            WAKE.set()
             return self.send(200, job)
         if p == "/api/results":
             name = unquote(urlparse(self.path).query.partition("name=")[2])

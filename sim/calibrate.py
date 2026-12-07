@@ -30,7 +30,7 @@ import metrics as M  # noqa: E402
 
 CSV = SIM / "calibration.csv"
 RESULTS = SIM / "results.json"
-FIELDS = ["views", "reach", "avg_watch_seconds", "skip_rate", "likes", "comments", "shares", "saves", "follows"]
+FIELDS = ["views", "rel_views", "reach", "avg_watch_seconds", "skip_rate", "likes", "comments", "shares", "saves", "follows"]
 FEATURES = ["hook", "brain", "retention", "craft", "log_duration"]
 PARAMS = ["early", "k_hook", "late", "k_engage", "k_stale"]
 BOUNDS = [(0.02, 0.5), (0.0, 4.0), (0.005, 0.3), (0.0, 2.0), (0.0, 0.5)]
@@ -184,43 +184,119 @@ def fit_audience(rows, say=print):
 
 
 # ---------------------------------------------------------------- 2. performance vs your median
-def fit_chance(rows, say=print):
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.metrics import roc_auc_score
-    keep = [r for r in rows if r["views"]]
-    out = {"n": len(keep), "trusted": False}
-    if len(keep) < MIN_CHANCE:
-        say(f"Chance: {len(keep)} reels with views. Need {MIN_CHANCE}; no chance figure is shown until then.")
-        return out
+def value(r, f):
+    """A feature of a matched reel: a score (hook, brain...) or any measured metric (m_<key>)."""
+    if f.startswith("m_"):
+        m = next((m for m in r["report"]["metrics"] if m["key"] == f[2:]), None)
+        return None if m is None else m["value"]
+    return r["report"]["features"].get(f)
+
+
+def target(keep):
+    """Hit = beats the reels posted around it (rel_views), else beats your median views."""
+    if all(r.get("rel_views") for r in keep):
+        rel = np.array([r["rel_views"] for r in keep])
+        return (rel >= np.median(rel)).astype(int), "views relative to the reels posted around it"
     views = np.array([r["views"] for r in keep])
-    X = np.array([[r["report"]["features"].get(f, 0.0) for f in FEATURES] for r in keep])
-    y = (views >= np.median(views)).astype(int)
-    if y.min() == y.max():
-        say("Chance: every reel sits on the same side of the median; nothing to learn.")
-        return out
-    mean, scale = X.mean(0), X.std(0) + 1e-6
-    Z = (X - mean) / scale
+    return (views >= np.median(views)).astype(int), "views"
+
+
+def loo(Z, y, C):
+    from sklearn.linear_model import LogisticRegression
     probs = np.zeros(len(y))
     for i in range(len(y)):
         tr = np.arange(len(y)) != i
         if len(set(y[tr])) < 2:
             probs[i] = y[tr].mean()
             continue
-        probs[i] = LogisticRegression(C=0.3).fit(Z[tr], y[tr]).predict_proba(Z[i:i + 1])[0, 1]
-    acc = float(((probs >= 0.5) == y).mean())
-    auc = float(roc_auc_score(y, probs))
-    m = LogisticRegression(C=0.3).fit(Z, y)
-    trusted = auc >= MIN_AUC
-    out.update(weights=dict(zip(FEATURES, map(float, m.coef_[0]))), bias=float(m.intercept_[0]),
-               mean=dict(zip(FEATURES, map(float, mean))), scale=dict(zip(FEATURES, map(float, scale))),
-               loo_accuracy=acc, loo_auc=auc, median=float(np.median(views)), trusted=bool(trusted),
+        probs[i] = LogisticRegression(C=C, max_iter=2000).fit(Z[tr], y[tr]).predict_proba(Z[i:i + 1])[0, 1]
+    return probs
+
+
+def fit_chance(rows, say=print):
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import roc_auc_score
+    keep = [r for r in rows if r["views"] or r.get("rel_views")]
+    out = {"n": len(keep), "trusted": False}
+    if len(keep) < MIN_CHANCE:
+        say(f"Chance: {len(keep)} reels with views. Need {MIN_CHANCE}; no chance figure is shown until then.")
+        return out
+    y, what = target(keep)
+    if y.min() == y.max():
+        say("Chance: every reel sits on the same side of the median; nothing to learn.")
+        return out
+    # Two candidates: the five scores, or every measured metric (heavily regularised).
+    keys = sorted({"m_" + m["key"] for m in keep[0]["report"]["metrics"] if m["value"] is not None})
+    keys = [k for k in keys if all(value(r, k) is not None for r in keep) and np.std([value(r, k) for r in keep]) > 0]
+    cands = {"scores": (FEATURES, 0.3), "metrics": (keys, 0.05)}
+    res = {}
+    for name, (feats, C) in cands.items():
+        X = np.array([[value(r, f) or 0.0 for f in feats] for r in keep], float)
+        mean, scale = X.mean(0), X.std(0) + 1e-6
+        Z = (X - mean) / scale
+        probs = loo(Z, y, C)
+        res[name] = dict(feats=feats, C=C, mean=mean, scale=scale, Z=Z, probs=probs,
+                         auc=float(roc_auc_score(y, probs)), acc=float(((probs >= 0.5) == y).mean()))
+        say(f"  {name} model ({len(feats)} inputs): on unseen reels accuracy {res[name]['acc']:.0%}, AUC {res[name]['auc']:.2f}")
+    # The bigger model must earn its place clearly; picking between two adds a little optimism.
+    best = res["metrics"] if res["metrics"]["auc"] >= res["scores"]["auc"] + 0.03 else res["scores"]
+    kind = "metrics" if best is res["metrics"] else "scores"
+    m = LogisticRegression(C=best["C"], max_iter=2000).fit(best["Z"], y)
+    trusted = best["auc"] >= MIN_AUC
+    out.update(model=kind, target=what, weights=dict(zip(best["feats"], map(float, m.coef_[0]))), bias=float(m.intercept_[0]),
+               mean=dict(zip(best["feats"], map(float, best["mean"]))), scale=dict(zip(best["feats"], map(float, best["scale"]))),
+               loo_accuracy=best["acc"], loo_auc=best["auc"], candidates={k: {"auc": v["auc"], "accuracy": v["acc"]} for k, v in res.items()},
+               median=float(np.median([r["views"] for r in keep if r["views"]] or [0])), trusted=bool(trusted),
                fitted_on=[r["video"] for r in keep],
-               unseen=[{"video": r["video"], "p": float(q), "hit": int(h)} for r, q, h in zip(keep, probs, y)])
-    say(f"Chance on {len(y)} reels (hit = views at or above your median, {np.median(views):,.0f}): on unseen reels "
-        f"accuracy {acc:.0%}, AUC {auc:.2f} (0.5 = coin flip). "
+               unseen=[{"video": r["video"], "p": float(q), "hit": int(h)} for r, q, h in zip(keep, best["probs"], y)])
+    say(f"Chance on {len(y)} reels (hit = {what} in the top half): using the {kind} model, on unseen reels "
+        f"accuracy {best['acc']:.0%}, AUC {best['auc']:.2f} (0.5 = coin flip). "
         + ("Good enough: the chance figure is switched on." if trusted else
-           f"Not good enough (needs AUC {MIN_AUC}); the chance figure stays off. The scores do not yet predict your views."))
+           f"Not good enough (needs AUC {MIN_AUC}); the chance figure stays off."))
     return out
+
+
+def fit_drivers(rows, say=print, boots=2000):
+    """Which measured things separate hits from misses? Each metric on its own: AUC with a bootstrap
+    95% interval. With ~45 metrics, about 2 will look 'significant' by luck alone; the report says so."""
+    keep = [r for r in rows if r["views"] or r.get("rel_views")]
+    if len(keep) < MIN_CHANCE:
+        return {}
+    y, what = target(keep)
+    if y.min() == y.max():
+        return {}
+    from sklearn.metrics import roc_auc_score
+    rng = np.random.default_rng(0)
+    metas = {m["key"]: m for m in keep[0]["report"]["metrics"]}
+    feats = ["s_" + k for k in ("brain", "retention", "craft", "total")] + ["m_" + k for k in metas]
+    out = []
+    for f in feats:
+        xs = [r["report"]["scores"].get(f[2:]) if f.startswith("s_") else value(r, f) for r in keep]
+        ok = [i for i, x in enumerate(xs) if x is not None and np.isfinite(x)]
+        if len(ok) < MIN_CHANCE:
+            continue
+        x, yy = np.array([xs[i] for i in ok], float), y[ok]
+        if yy.min() == yy.max() or np.std(x) == 0:
+            continue
+        auc = float(roc_auc_score(yy, x))
+        bs = []
+        for _ in range(boots):
+            idx = rng.integers(0, len(x), len(x))
+            if yy[idx].min() != yy[idx].max():
+                bs.append(roc_auc_score(yy[idx], x[idx]))
+        lo, hi = np.percentile(bs, [2.5, 97.5])
+        meta = metas.get(f[2:], {}) if f.startswith("m_") else {}
+        out.append({"key": f, "name": meta.get("name", f[2:].capitalize() + " score"), "group": meta.get("group", "Scores"),
+                    "unit": meta.get("unit", ""), "auc": auc, "low": float(lo), "high": float(hi),
+                    "hits": float(np.median(x[yy == 1])), "misses": float(np.median(x[yy == 0])),
+                    "clear": bool(lo > 0.5 or hi < 0.5), "n": len(x)})
+    out.sort(key=lambda d: -abs(d["auc"] - 0.5))
+    clear = [d for d in out if d["clear"]]
+    say(f"Drivers: {len(clear)} of {len(out)} measurements clearly separate hits from misses "
+        f"(about {0.05 * len(out):.0f} would by luck alone).")
+    for d in clear[:8]:
+        say(f"  {d['name']}: hits {d['hits']:.2f} vs misses {d['misses']:.2f}, AUC {d['auc']:.2f} ({d['low']:.2f}-{d['high']:.2f})")
+    return {"drivers": out, "drivers_target": what, "drivers_n": len(keep)}
 
 
 def run(say=print):
@@ -232,6 +308,7 @@ def run(say=print):
         rescore(say)
         rows = load_rows(lambda *a: None)
     model.update(fit_chance(rows, say))
+    model.update(fit_drivers(rows, say))
     M.CALIBRATION.write_text(json.dumps(model, indent=1), encoding="utf-8")
     rescore(say)
     return model
