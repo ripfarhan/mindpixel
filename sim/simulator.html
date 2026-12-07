@@ -38,6 +38,9 @@ h3{font-size:12px;font-weight:600;color:var(--ink2);margin:16px 4px 8px;text-tra
 .media{position:sticky;top:16px}
 .card{background:var(--surface);border:1px solid var(--ring);border-radius:16px}
 .worst{margin-top:10px;font-size:13px}.worst span{color:var(--ink2)}
+.msc{display:flex;align-items:center;gap:8px;min-width:190px}.msc b{font-variant-numeric:tabular-nums;width:24px;text-align:right}
+.mbar{width:70px;height:6px;border-radius:3px;background:var(--surface2);overflow:hidden;flex:none}.mbar i{display:block;height:100%;border-radius:3px}
+.mt td.nt{color:var(--ink2);font-size:12px}
 .range{color:var(--ink2);font-size:13px}
 .badge.proof{border-color:#7a5b00;color:var(--warning)}
 .rform{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:14px}
@@ -540,7 +543,7 @@ function render() {
   const sec4 = el("section", {class: "card"}, el("h2", {}, "Brain profile"),
     el("p", {class: "lead"}, "Average predicted response of each area over the reliable part of the video, against the reference set. Right = more than usual."));
   const prof = el("div", {class: "prof"});
-  const rows = r.metrics.filter(m => m.group === "Brain areas (vs reference)");
+  const rows = r.metrics.filter(m => m.group.startsWith("Brain areas"));
   const mx = Math.max(1, ...rows.map(m => Math.abs(m.value)));
   for (const m of rows) {
     const w = Math.abs(m.value) / mx * 50, pos = m.value >= 0;
@@ -550,22 +553,27 @@ function render() {
   }
   sec4.append(prof); main.append(sec4);
 
-  // ---- all metrics
+  // ---- all metrics: each scored on its own against a fixed target, not against other videos
   const sec5 = el("section", {class: "card"}, el("h2", {}, "All metrics"),
-    el("p", {class: "lead"}, "Compared with the other " + (LIB.length - 1) + " analysed videos in your library."));
-  const tb = el("table"); tb.append(el("tr", {}, el("th", {}, "Metric"), el("th", {}, "This video"), el("th", {}, "Library median"), el("th", {}, "Rank")));
+    el("p", {class: "lead"}, "Each metric is scored on its own, 0-100 against a fixed target for short-form video: Good 75+, OK 50+, Weak 25+, Bad below. Rows without a score are facts with no right answer (tempo, number of cuts)."));
+  const MS = q => q >= 75 ? ["good", "Good"] : q >= 50 ? ["info", "OK"] : q >= 25 ? ["warning", "Weak"] : ["critical", "Bad"];
+  const scored = r.metrics.filter(m => m.score != null);
+  const counts = {Good: 0, OK: 0, Weak: 0, Bad: 0}; scored.forEach(m => counts[MS(m.score)[1]]++);
+  sec5.append(el("div", {class: "aud", style: "margin:0 0 12px"}, ...Object.entries(counts).map(([lbl, c]) => el("span", {}, el("b", {}, c), " " + lbl))));
+  const tb = el("table", {class: "mt"}); tb.append(el("tr", {}, el("th", {}, "Metric"), el("th", {}, "This video"), el("th", {}, "Score"), el("th", {}, "Target")));
   let g = null;
   for (const m of r.metrics) {
     if (m.group !== g) { g = m.group; tb.append(el("tr", {class: "g"}, el("td", {colspan: 4}, g))); }
-    const others = LIB.filter(x => x.name !== r.name).map(x => x.values[m.key]).filter(q => q != null && isFinite(q)).sort((a, b) => a - b);
-    const med = others.length ? others[Math.floor(others.length / 2)] : null;
-    const above = m.value == null || !others.length ? null : others.filter(q => q < m.value).length;
-    const dec = m.decimals ?? 2, medText = med == null ? "–" : fmt(med, dec, m.signed) + (m.unit ? " " + m.unit : "");
+    let sc = el("span", {class: "nt"}, "–");
+    if (m.score != null) {
+      const [kind, lbl] = MS(m.score);
+      sc = el("div", {class: "msc"}, el("div", {class: "mbar"}, el("i", {style: `width:${Math.max(2, m.score)}%;background:${STATUS[kind].c}`})),
+        el("b", {}, Math.round(m.score)), sevTag(kind, lbl));
+    }
     tb.append(el("tr", {}, el("td", {}, m.name, m.note ? el("div", {class: "nt"}, m.note) : null), el("td", {class: "num"}, m.text),
-      el("td", {class: "num"}, medText),
-      el("td", {class: "num"}, above == null ? "–" : "above " + above + " of " + others.length)));
+      el("td", {}, sc), el("td", {class: "nt"}, m.target || "")));
   }
-  sec5.append(tb); main.append(sec5);
+  sec5.append(el("div", {style: "overflow-x:auto"}, tb)); main.append(sec5);
 
   // ---- how it works
   main.append(el("section", {class: "card about"}, el("h2", {}, "How this works, and its limits"),

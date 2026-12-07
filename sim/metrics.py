@@ -453,58 +453,96 @@ def analyse(d, ref=None, library=None):
         verdict += f" (held back by {capped_by})"
     proven = bool(cal_info.get("trusted"))
 
-    # ---------- detailed metric table
+    # ---------- detailed metric table. Every metric is scored on its own against a fixed target
+    # (0-100, Good 75+, OK 50+, Weak 25+, Bad below), never against the other videos in the library.
+    # Descriptive facts (tempo, number of cuts...) have no score: there is no right value.
     rows = []
 
-    def row(group, name, value, unit="", fmt="{:.2f}", note="", key=None):
+    def lin(x, zero, full):
+        """0 at `zero`, 100 at `full` (either direction), clipped."""
+        return None if x is None else 100 * clip01((x - zero) / (full - zero))
+
+    def window(x, ok_lo, ok_hi, zero_lo, zero_hi):
+        """100 inside [ok_lo, ok_hi], falling to 0 at zero_lo / zero_hi."""
+        if x is None:
+            return None
+        if x < ok_lo:
+            return lin(x, zero_lo, ok_lo)
+        if x > ok_hi:
+            return lin(x, zero_hi, ok_hi)
+        return 100.0
+
+    def brainz(v):
+        return lin(v, -1.0, 1.0)  # reference average (0) = 50, one SD above = 100
+
+    def row(group, name, value, unit="", fmt="{:.2f}", note="", key=None, score=None, target=""):
         import re
         dec = re.search(r"\.(\d)f", fmt)
         rows.append({"group": group, "name": name, "value": None if value is None else float(value),
                      "text": "n/a" if value is None else fmt.format(value) + (f" {unit}" if unit else ""),
                      "note": note, "key": key or name, "decimals": int(dec.group(1)) if dec else 2,
-                     "signed": "+" in fmt, "unit": unit})
+                     "signed": "+" in fmt, "unit": unit,
+                     "score": None if score is None or not np.isfinite(score) else float(score), "target": target})
 
-    row("Audience (simulated)", "Still watching after 3 s", hold3 * 100, "%", "{:.0f}", "the scroll decision", "hold3")
-    row("Audience (simulated)", "Average watch", avg_watch * 100, "% of the video", "{:.0f}", "", "avg_watch")
-    row("Audience (simulated)", "Average watch time", avg_watch * duration, "s", "{:.1f}", "", "watch_time")
-    row("Audience (simulated)", "Reach the end", completion * 100, "%", "{:.0f}", "", "completion")
-    row("Brain (predicted)", "Engagement index, average", mean_E, "", "{:+.2f}", "0 = reference average", "mean_E")
-    row("Opening (measured)", "Opening score", hook01 * 100, "/100", "{:.0f}", "first second, measured from the file", "hook01")
-    row("Opening (measured)", "Movement in the first second", op.get("motion_1s", 0) * 100, "", "{:.1f}", "pixel change per frame, 0-100", "open_motion")
-    row("Opening (measured)", "First cut or burst of movement", op.get("first_change_s"), "s", "{:.1f}", "", "open_change")
-    row("Opening (measured)", "Sound starts", op.get("sound_start_s"), "s", "{:.2f}", "first moment above -35 dB", "open_sound")
-    row("Opening (measured)", "Loudness, first half-second", op.get("loud_0"), "dB", "{:.0f}", "", "open_loud")
-    row("Opening (measured)", "First frame brightness", op.get("brightness_0", 0) * 100, "", "{:.0f}", "0-100", "open_bright")
-    row("Opening (measured)", "First frame contrast", op.get("contrast_0", 0) * 100, "", "{:.0f}", "0-100", "open_contrast")
-    row("Brain (predicted)", "Engagement index, 4-7 s", hook_brain, "", "{:+.2f}", "first reliable seconds after the opening", "hook_E")
-    row("Brain (predicted)", "Weakest 5 s", worst_E, "", "{:+.2f}", f"at {clock(worst_at)}", "worst_E")
-    row("Brain (predicted)", "Last third", tail_E, "", "{:+.2f}", "the ending", "tail_E")
-    row("Brain (predicted)", "Engagement index, last 5 s", end_E, "", "{:+.2f}", "edge of clip: less reliable", "end_E")
-    row("Brain (predicted)", "Engagement swing", float(np.std(E[core])), "", "{:.2f}", "how much it rises and falls", "swing_E")
-    row("Brain (predicted)", "Time in flat stretches", sum(x["end"] - x["start"] for x in boring), "s", "{:.0f}", "", "flat_s")
+    A, O, B, BA, P, SO, PI = ("Audience (simulated)", "Opening (measured)", "Brain (predicted)", "Brain areas (predicted)",
+                              "Pacing", "Sound", "Picture")
+    row(A, "Still watching after 3 s", hold3 * 100, "%", "{:.0f}", "the scroll decision", "hold3", lin(hold3 * 100, 30, 75), "70%+ strong, under 40% weak")
+    row(A, "Average watch", avg_watch * 100, "% of the video", "{:.0f}", "", "avg_watch", lin(avg_watch * 100, 15, 60), "50%+ of the video")
+    row(A, "Average watch time", avg_watch * duration, "s", "{:.1f}", "", "watch_time")
+    row(A, "Reach the end", completion * 100, "%", "{:.0f}", "", "completion", lin(completion * 100, 5, 40), "30%+ reach the end")
+    fc_score = 100.0 if op.get("motion_1s", 0) >= 0.15 else (0.0 if fc is None else lin(fc, 3.0, 1.0))
+    row(O, "Opening score", hook01 * 100, "/100", "{:.0f}", "first second, measured from the file", "hook01", hook01 * 100, "75+")
+    row(O, "Movement in the first second", op.get("motion_1s", 0) * 100, "", "{:.1f}", "pixel change per frame, 0-100", "open_motion",
+        lin(op.get("motion_1s", 0) * 100, 0, 25), "15+")
+    row(O, "First cut or burst of movement", fc, "s", "{:.1f}", "constant movement counts" if op.get("motion_1s", 0) >= 0.15 else "", "open_change",
+        fc_score, "within 1 s")
+    row(O, "Sound starts", sound0, "s", "{:.2f}", "first moment above -35 dB", "open_sound",
+        0.0 if sound0 is None else lin(sound0, 1.5, 0.3), "by 0.3 s")
+    row(O, "Loudness, first half-second", loud0, "dB", "{:.0f}", "", "open_loud", None if loud0 is None else lin(loud0, -30, -14), "-14 dB or louder")
+    row(O, "First frame brightness", op.get("brightness_0", 0) * 100, "", "{:.0f}", "0-100", "open_bright",
+        window(op.get("brightness_0", 0) * 100, 30, 75, 8, 97), "30-75")
+    row(O, "First frame contrast", op.get("contrast_0", 0) * 100, "", "{:.0f}", "0-100", "open_contrast", lin(op.get("contrast_0", 0) * 100, 5, 30), "25+")
+    row(B, "Engagement index, average", mean_E, "", "{:+.2f}", "0 = reference average", "mean_E", brainz(mean_E), "+0.5 or higher")
+    row(B, "Engagement index, 4-7 s", hook_brain, "", "{:+.2f}", "first reliable seconds after the opening", "hook_E", brainz(hook_brain), "+0.5 or higher")
+    row(B, "Weakest 5 s", worst_E, "", "{:+.2f}", f"at {clock(worst_at)}", "worst_E", brainz(worst_E), "above 0")
+    row(B, "Last third", tail_E, "", "{:+.2f}", "the ending", "tail_E", brainz(tail_E), "+0.5 or higher")
+    row(B, "Engagement index, last 5 s", end_E, "", "{:+.2f}", "edge of clip: less reliable", "end_E", brainz(end_E), "+0.5 or higher")
+    row(B, "Engagement swing", float(np.std(E[core])), "", "{:.2f}", "how much it rises and falls", "swing_E")
+    flat_s = sum(x["end"] - x["start"] for x in boring)
+    row(B, "Time in flat stretches", flat_s, "s", "{:.0f}", f"{100 * flat_s / max(duration, 1):.0f}% of the video", "flat_s",
+        lin(100 * flat_s / max(duration, 1), 40, 0), "none")
+    UP = {"visual", "dorsal_attention", "salience", "somatomotor", "faces", "motion", "hearing", "strength"}
     for k in KEYS:
         if k == "change":
             continue
-        row("Brain areas (vs reference)", LABEL[k], float(z[k][core].mean()), "", "{:+.2f}", MEANING[k], "z_" + k)
-    row("Pacing", "Length", duration, "s", "{:.1f}", "", "duration")
-    row("Pacing", "Cuts", len(cuts), "", "{:.0f}", "", "cuts")
-    row("Pacing", "Average shot", avg_shot, "s", "{:.1f}", "", "avg_shot")
-    row("Pacing", "Longest shot", longest, "s", "{:.1f}", f"starts {clock(longest_at)}", "longest_shot")
-    row("Pacing", "First change on screen", first_change, "s", "{:.0f}", "cut, motion burst or brain jump", "first_change")
-    row("Pacing", "Movement", med_motion * 100, "", "{:.1f}", "average pixel change per frame, 0-100", "motion")
-    row("Pacing", "Loops back to start", facts.get("loop_similarity"), "", "{:.2f}", "1 = last frame matches first", "loop")
-    row("Sound", "Tempo", facts.get("bpm"), "BPM", "{:.0f}", "", "bpm")
-    row("Sound", "Beat strength", facts.get("beat_strength"), "", "{:.2f}", "0 = no steady beat, 1 = metronome", "beat")
-    row("Sound", "Cuts locked to the beat", facts.get("beat_lock"), "", "{:.2f}",
-        f"random cuts would give about {facts['beat_lock_chance']:.2f}" if "beat_lock_chance" in facts else "", "beat_lock")
-    row("Sound", "Average loudness", loud_mean, "dB", "{:.1f}", "", "loudness")
-    row("Sound", "Loudness range", loud_range, "dB", "{:.1f}", "dynamics", "loud_range")
-    row("Sound", "Near-silent", silence * 100, "%", "{:.0f}", "", "silence")
-    row("Picture", "Frame", None, note="vertical" if vertical else "square" if square else "landscape", key="frame")
+        v = float(z[k][core].mean())
+        sc = brainz(v) if k in UP else brainz(-v) if k == "default" else None
+        tg = "above 0 (higher = more)" if k in UP else "below 0 (lower = less drifting)" if k == "default" else ""
+        row(BA, LABEL[k], v, "", "{:+.2f}", MEANING[k], "z_" + k, sc, tg)
+    row(P, "Length", duration, "s", "{:.1f}", "", "duration", window(duration, 7, 25, 2, 70), "7-25 s")
+    row(P, "Cuts", len(cuts), "", "{:.0f}", "", "cuts")
+    row(P, "Average shot", avg_shot, "s", "{:.1f}", "", "avg_shot", window(avg_shot, 0.7, 3.0, 0.2, 8.0) if len(cuts) else None,
+        "0.7-3 s" if len(cuts) else "one continuous shot")
+    row(P, "Longest shot", longest, "s", "{:.1f}", f"starts {clock(longest_at)}", "longest_shot", lin(longest, 12, 4) if len(cuts) else None,
+        "4 s or less" if len(cuts) else "")
+    row(P, "Movement", med_motion * 100, "", "{:.1f}", "average pixel change per frame, 0-100", "motion", lin(med_motion * 100, 1, 8), "8+")
+    row(P, "Loops back to start", facts.get("loop_similarity"), "", "{:.2f}", "1 = last frame matches first", "loop",
+        lin(facts.get("loop_similarity"), 0.4, 0.9), "0.9+")
+    row(SO, "Tempo", facts.get("bpm"), "BPM", "{:.0f}", "", "bpm")
+    row(SO, "Beat strength", facts.get("beat_strength"), "", "{:.2f}", "0 = no steady beat, 1 = metronome", "beat",
+        lin(facts.get("beat_strength"), 0.0, 0.6), "0.6+")
+    bl, blc = facts.get("beat_lock"), facts.get("beat_lock_chance")
+    row(SO, "Cuts locked to the beat", bl, "", "{:.2f}", f"random cuts would give about {blc:.2f}" if blc else "", "beat_lock",
+        None if bl is None else lin(bl, blc, 0.8), "0.8+")
+    row(SO, "Average loudness", loud_mean, "dB", "{:.1f}", "", "loudness", window(loud_mean, -18, -8, -32, 0), "-18 to -8 dB")
+    row(SO, "Loudness range", loud_range, "dB", "{:.1f}", "dynamics", "loud_range")
+    row(SO, "Near-silent", silence * 100, "%", "{:.0f}", "", "silence", lin(silence * 100, 25, 0), "under 5%")
+    row(PI, "Frame", None, note="vertical" if vertical else "square" if square else "landscape", key="frame",
+        score=100.0 if vertical else 60.0 if square else 15.0, target="9:16 vertical")
     rows[-1]["text"] = f"{vinfo['width']}x{vinfo['height']}"
-    row("Picture", "Brightness", bright * 100, "", "{:.0f}", "0-100", "brightness")
-    row("Picture", "Dark frames", dark_share * 100, "%", "{:.0f}", "", "dark")
-    row("Picture", "Colourfulness", colour * 100, "", "{:.0f}", "0-100", "colour")
+    row(PI, "Brightness", bright * 100, "", "{:.0f}", "0-100", "brightness", window(bright * 100, 30, 70, 8, 95), "30-70")
+    row(PI, "Dark frames", dark_share * 100, "%", "{:.0f}", "", "dark", lin(dark_share * 100, 40, 0), "under 10%")
+    row(PI, "Colourfulness", colour * 100, "", "{:.0f}", "0-100", "colour", lin(colour * 100, 5, 35), "35+")
 
     # ---------- segments: the video in chunks, each rated, with a frame
     seg_len = 3 if n <= 30 else 5 if n <= 90 else 10 if n <= 240 else 20

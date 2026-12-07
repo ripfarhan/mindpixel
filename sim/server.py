@@ -131,9 +131,12 @@ def run_job(job):
 
 
 def rescore(folders=None):
-    lib = M.library_pool(M.all_analyses())
-    for d in folders or M.all_analyses():
-        M.analyse(d, library=lib)
+    """Score in a fresh process, so reports always use the current metrics.py (no restart needed)."""
+    r = subprocess.run([PY, str(SIM / "metrics.py"), *map(str, folders or [])], cwd=str(RUN),
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    if r.returncode:
+        raise RuntimeError("Scoring failed: " + r.stderr[-800:])
 
 
 def worker():
@@ -187,7 +190,16 @@ def calibrate_bg():
         CAL.update(running=True, again=False, log=[])
     try:
         while True:
-            C.run(say=lambda *a: (CAL["log"].append(" ".join(map(str, a))), log("calibrate:", *a)))
+            pr = subprocess.Popen([PY, "-u", str(SIM / "calibrate.py")], cwd=str(RUN), stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                  env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            for line in pr.stdout:  # fresh process: always the current calibrate.py and metrics.py
+                line = line.strip()
+                if line and "frame size" not in line and "Warning" not in line:
+                    CAL["log"].append(line)
+                    log("calibrate:", line)
+            if pr.wait():
+                CAL["log"].append("Calibration failed; see the server window.")
             with LOCK:
                 if not CAL["again"]:
                     break
